@@ -131,6 +131,61 @@ def remove_ban(conn, ip):
     conn.commit()
 
 
+def cmd_json(conn):
+    """Outputs raw JSON metrics for passive metrics polling."""
+    metrics = {
+        "active_bans": 0,
+        "ipv4_bans": 0,
+        "ipv6_bans": 0,
+        "persistent_bans": 0,
+        "ban_rate_24h": 0.0,
+        "unban_rate_24h": 0.0,
+        "net_growth_rate": 0.0,
+        "total_historical_bans": 0
+    }
+
+    try:
+        # 1. Fetch current database cache metrics
+        bans = get_active_bans(conn)
+        metrics["active_bans"] = len(bans)
+        metrics["ipv4_bans"] = sum(1 for row in bans if ":" not in row[0])
+        metrics["ipv6_bans"] = sum(1 for row in bans if ":" in row[0])
+        metrics["persistent_bans"] = sum(1 for row in bans if row[1] == float("inf"))
+
+        # 2. Fetch historical log metrics
+        if os.path.exists(HISTORY_DB_PATH):
+            with sqlite3.connect(HISTORY_DB_PATH) as h_conn:
+                now_ts = time.time()
+                day_ago = now_ts - 86400
+
+                cur = h_conn.execute(
+                    "SELECT COUNT(*) FROM decisions WHERE action = 'ban' AND timestamp >= ?",
+                    (day_ago,)
+                )
+                bans_per_hour = cur.fetchone()[0] / 24.0
+
+                cur = h_conn.execute(
+                    "SELECT COUNT(*) FROM decisions WHERE action = 'unban' AND timestamp >= ?",
+                    (day_ago,)
+                )
+                unbans_per_hour = cur.fetchone()[0] / 24.0
+
+                cur = h_conn.execute("SELECT COUNT(*) FROM decisions WHERE action = 'ban'")
+                total_hist = cur.fetchone()[0]
+
+                metrics["ban_rate_24h"] = round(bans_per_hour, 2)
+                metrics["unban_rate_24h"] = round(unbans_per_hour, 2)
+                metrics["net_growth_rate"] = round(bans_per_hour - unbans_per_hour, 2)
+                metrics["total_historical_bans"] = total_hist
+
+        # 3. Output strictly valid JSON
+        print(json.dumps(metrics))
+
+    except Exception as e:
+        # Fallback to an error JSON
+        print(json.dumps({"error": str(e)}))
+
+
 def cmd_list(conn):
     bans = get_active_bans(conn)
     line_width = 50
@@ -408,6 +463,7 @@ def main():
     hist_parser.add_argument("--hours", type=float, default=3.0, help="Telemetry time parsing constraint (default: 3)")
 
     sub.add_parser("ping", help="Validate process loop runtime status")
+    sub.add_parser("json", help="Dump raw JSON metrics")
 
     args = parser.parse_args()
 
@@ -437,6 +493,8 @@ def main():
         cmd_unban(conn, args.ip)
     elif args.command == "history":
         cmd_history(hours=args.hours)
+    elif args.command == "json":
+        cmd_json(conn)
     else:
         parser.print_help()
 
