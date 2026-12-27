@@ -8,6 +8,7 @@ and dynamically bans offending IPs using nftables sets.
 import os
 import sys
 import json
+import math
 import time
 import socket
 import sqlite3
@@ -253,70 +254,122 @@ class NftablesManager:
     def __init__(self, dry_run: bool = False):
         self.dry_run = dry_run
 
-    def init_ban_chain(self):
-        """Atomically initialize the negative-priority inet table, sets, and drop chains."""
+    @staticmethod
+    def _nft(script: str) -> str:
+        """Run a script as a single nft transaction. Returns the error message, or '' on success."""
+        try:
+            result = subprocess.run(["nft", "-f", "-"], input=script, capture_output=True, text=True)
+        except OSError as e:
+            return str(e)
+        if result.returncode == 0:
+            return ""
+        # nft echoes the whole failing line, which can hold thousands of IPs. The first line has the reason.
+        return (result.stderr.strip() or "unknown nft error").splitlines()[0]
+
+    @staticmethod
+    def _set_name(ip: str) -> str:
+        return "pcap_banned_v6" if ":" in ip else "pcap_banned_v4"
+
+    @staticmethod
+    def _timeout(seconds: float) -> str:
+        """Kernel timer for a set element. nft rejects very large second counts, so days are split off."""
+        if math.isinf(seconds):
+            return ""
+        seconds = max(1, math.ceil(seconds))
+        return f" timeout {seconds // 86400}d{seconds % 86400}s"
+
+    def rebuild(self, bans: list[tuple[str, float]]) -> bool:
+        """
+        Replace the whole table with the given (ip, unban_time) bans in one atomic transaction.
+        Protection never lapses, and entries left behind by crashes or older versions are cleaned up.
+        """
         if self.dry_run:
             print("[SIMULATE] Initializing zero-trust inet table 'pcap_watch' at priority -10")
-            return
+            return True
 
-        # Atomic nftables ruleset definition
-        ruleset = """
-        add table inet pcap_watch
-        add set inet pcap_watch pcap_banned_v4 { type ipv4_addr; flags timeout; }
-        add set inet pcap_watch pcap_banned_v6 { type ipv6_addr; flags timeout; }
+        now = time.time()
+        members = {"pcap_banned_v4": [], "pcap_banned_v6": []}
+        for ip, unban_time in bans:
+            try:
+                ipaddress.ip_address(ip)  # A single invalid entry would make nft reject the whole transaction
+            except ValueError:
+                print(f"[{timestamp()}] WARNING: Skipping invalid IP in ban database: {ip!r}", file=sys.stderr)
+                continue
+            members[self._set_name(ip)].append(ip + self._timeout(unban_time - now))
+        elements = "".join(f"add element inet pcap_watch {name} {{ {', '.join(ips)} }}\n"
+                           for name, ips in members.items() if ips)
 
-        add chain inet pcap_watch input_guard { type filter hook input priority -10; policy accept; }
-        add chain inet pcap_watch forward_guard { type filter hook forward priority -10; policy accept; }
+        # Per-IP counters need nftables 0.9.5+ and kernel 5.7+. Older systems get the same sets without them.
+        for counter in ("counter;", ""):
+            error = self._nft(f"""
+            add table inet pcap_watch
+            delete table inet pcap_watch
+            table inet pcap_watch {{
+                set pcap_banned_v4 {{ type ipv4_addr; flags timeout; {counter} }}
+                set pcap_banned_v6 {{ type ipv6_addr; flags timeout; {counter} }}
 
-        flush chain inet pcap_watch input_guard
-        flush chain inet pcap_watch forward_guard
+                chain input_guard {{
+                    type filter hook input priority -10; policy accept;
+                    ip saddr @pcap_banned_v4 counter drop
+                    ip6 saddr @pcap_banned_v6 counter drop
+                }}
+                chain forward_guard {{
+                    type filter hook forward priority -10; policy accept;
+                    ip saddr @pcap_banned_v4 counter drop
+                    ip6 saddr @pcap_banned_v6 counter drop
+                }}
+            }}
+            {elements}""")
+            if not error:
+                count = sum(len(ips) for ips in members.values())
+                print(f"[{timestamp()}] Nftables zero-trust inet table 'pcap_watch' initialized at priority -10 "
+                      f"with {count} active bans.")
+                return True
 
-        add rule inet pcap_watch input_guard ip saddr @pcap_banned_v4 counter drop
-        add rule inet pcap_watch input_guard ip6 saddr @pcap_banned_v6 counter drop
-        add rule inet pcap_watch forward_guard ip saddr @pcap_banned_v4 counter drop
-        add rule inet pcap_watch forward_guard ip6 saddr @pcap_banned_v6 counter drop
-        """
+        print(f"[{timestamp()}] CRITICAL: Failed to initialize nftables: {error}", file=sys.stderr)
+        return False
 
-        result = subprocess.run(["nft", "-f", "-"], input=ruleset, capture_output=True, text=True)
-        if result.returncode != 0:
-            print(f"[{timestamp()}] CRITICAL: Failed to initialize nftables: {result.stderr.strip()}", file=sys.stderr)
-            sys.exit(1)
-        else:
-            print(f"[{timestamp()}] Nftables zero-trust inet table 'pcap_watch' initialized at priority -10.")
-
-    def ban_ip(self, ip: str, duration: int = 0):
-        family_type = "ip6" if ":" in ip else "ip"
-        set_name = "pcap_banned_v6" if family_type == "ip6" else "pcap_banned_v4"
-
-        if self.dry_run:
-            timeout_str = f" timeout {duration}s" if duration > 0 else ""
-            print(f"[SIMULATE] nft add element inet pcap_watch {set_name} {{ {ip}{timeout_str} }}")
-            return
-
-        print(
-            f"[{timestamp()}] BANNING IP: {ip} -> inet pcap_watch set '{set_name}' for {duration if duration > 0 else 'permanent'}s")
-        cmd = ["nft", "add", "element", "inet", "pcap_watch", set_name, "{", ip]
-        if duration > 0:
-            cmd.extend(["timeout", f"{duration}s"])
-        cmd.append("}")
-
-        result = subprocess.run(cmd, capture_output=True, text=True)
-        if result.returncode != 0 and "File exists" not in result.stderr:
-            print(f"[{timestamp()}] ERROR: nft ban failed: {result.stderr.strip()}", file=sys.stderr)
-
-    def unban_ip(self, ip: str):
-        family_type = "ip6" if ":" in ip else "ip"
-        set_name = "pcap_banned_v6" if family_type == "ip6" else "pcap_banned_v4"
-
-        if self.dry_run:
-            print(f"[SIMULATE] nft delete element inet pcap_watch {set_name} {{ {ip} }}")
-            return
-
-        print(f"[{timestamp()}] UNBANNING IP: {ip} from inet pcap_watch set '{set_name}'")
-        result = subprocess.run(["nft", "delete", "element", "inet", "pcap_watch", set_name, "{", ip, "}"],
+    def is_intact(self) -> bool:
+        """Check that the drop rules still exist. Tools running 'nft flush ruleset' remove them."""
+        result = subprocess.run(["nft", "list", "chain", "inet", "pcap_watch", "input_guard"],
                                 capture_output=True, text=True)
-        if result.returncode != 0 and "does not exist" not in result.stderr and "No such file" not in result.stderr:
-            print(f"[{timestamp()}] ERROR: nft unban failed: {result.stderr.strip()}", file=sys.stderr)
+        return result.returncode == 0 and "@pcap_banned_v4" in result.stdout
+
+    def ban_ip(self, ip: str, duration: int = 0) -> bool:
+        set_name = self._set_name(ip)
+        timeout = self._timeout(duration if duration > 0 else math.inf)
+
+        if self.dry_run:
+            print(f"[SIMULATE] nft add element inet pcap_watch {set_name} {{ {ip}{timeout} }}")
+            return True
+
+        print(f"[{timestamp()}] BANNING IP: {ip} -> inet pcap_watch set '{set_name}' "
+              f"{f'for {duration}s' if duration > 0 else 'permanently'}")
+        # Re-adding an IP does not reset its timer on older kernels, so any previous entry is replaced
+        error = self._nft(f"""
+        add element inet pcap_watch {set_name} {{ {ip} }}
+        delete element inet pcap_watch {set_name} {{ {ip} }}
+        add element inet pcap_watch {set_name} {{ {ip}{timeout} }}
+        """)
+        if error:
+            print(f"[{timestamp()}] ERROR: nft ban failed: {error}", file=sys.stderr)
+        return not error
+
+    def unban_ips(self, ips: list[str]) -> bool:
+        if self.dry_run:
+            print(f"[SIMULATE] nft delete elements from inet pcap_watch: {', '.join(ips)}")
+            return True
+
+        script = ""
+        for ip in ips:
+            print(f"[{timestamp()}] UNBANNING IP: {ip} from inet pcap_watch set '{self._set_name(ip)}'")
+            # The kernel timer usually removed the IP already. Adding it first keeps the delete from failing.
+            script += (f"add element inet pcap_watch {self._set_name(ip)} {{ {ip} }}\n"
+                       f"delete element inet pcap_watch {self._set_name(ip)} {{ {ip} }}\n")
+        error = self._nft(script)
+        if error:
+            print(f"[{timestamp()}] ERROR: nft unban failed: {error}", file=sys.stderr)
+        return not error
 
 
 class InMemoryHitTracker:
@@ -404,7 +457,9 @@ class Database:
         self.conn.close()
 
     def get_ban(self, ip: str):
-        cur = self.conn.execute("SELECT unban_time, rule_desc FROM bans WHERE ip = ?", (ip,))
+        """Return the active ban for an IP. Expired rows are ignored so a returning attacker is banned again."""
+        cur = self.conn.execute("SELECT unban_time, rule_desc FROM bans WHERE ip = ? AND unban_time > ?",
+                                (ip, time.time()))
         return cur.fetchone()
 
     def add_ban(self, ip: str, unban_time: float, rule_desc: str):
@@ -596,6 +651,8 @@ class NetWatch:
 
         # Initialize engines
         self.nft = NftablesManager(dry_run=self.dry_run)
+        self.ban_lock = threading.Lock()  # Keeps database and firewall changes of both threads in step
+        self.repair_needed = False
         self.db_path = config["db_path"]
         self.db = Database(self.db_path, dry_run=self.dry_run)
         self.hit_tracker = InMemoryHitTracker()
@@ -646,24 +703,35 @@ class NetWatch:
 
                 self._log(f"ALERT: IP {ip} triggered rule '{rule['description']}' (Hits: {count}/{rule['threshold']})",
                           force=True)
-                self.db.add_ban(ip, unban_time, rule["description"])
-                self.nft.ban_ip(ip, ban_duration)
+                with self.ban_lock:
+                    self.db.add_ban(ip, unban_time, rule["description"])
+                    if not self.nft.ban_ip(ip, ban_duration):
+                        self.repair_needed = True  # The unban thread rebuilds the firewall from the database
                 self.decision_log.log_ban(ip, rule["description"], ban_duration, event_time)
+
+    def _maintain_bans(self, db: Database):
+        """Repair the firewall if it no longer matches the database, then remove expired bans."""
+        with self.ban_lock:
+            if self.repair_needed or not self.nft.is_intact():
+                print(f"[{timestamp()}] WARNING: Firewall table is missing or incomplete, rebuilding it.", file=sys.stderr)
+                self.repair_needed = not self.nft.rebuild(db.get_active_bans())
+
+            expired = db.get_expired_bans(time.time())
+            if expired and self.nft.unban_ips([ip for ip, _ in expired]):
+                for ip, expired_time in expired:
+                    if db.try_remove_expired_ban(ip, expired_time):
+                        self.decision_log.log_unban(ip, time.time())
 
     def _unban_loop(self):
         unban_db = Database(self.db_path, dry_run=self.dry_run)
         try:
-            while not self._shutdown_event.is_set():
-                self._shutdown_event.wait(self.unban_check_interval)
-                if self._shutdown_event.is_set():
-                    break
+            while not self._shutdown_event.wait(self.unban_check_interval):
                 if self.dry_run:
                     continue
-                now = time.time()
-                for ip, expired_time in unban_db.get_expired_bans(now):
-                    if unban_db.try_remove_expired_ban(ip, expired_time):
-                        self.nft.unban_ip(ip)
-                        self.decision_log.log_unban(ip, time.time())
+                try:
+                    self._maintain_bans(unban_db)
+                except Exception as e:  # A single failure (e.g. a locked database) must not end this thread
+                    print(f"[{timestamp()}] ERROR in ban maintenance: {e}", file=sys.stderr)
         finally:
             unban_db.close()
 
@@ -676,10 +744,8 @@ class NetWatch:
         num_rules = self.rules_engine.load()
         self._log(f"Loaded {num_rules} intrusion detection rules.", force=True)
 
-        if not self.dry_run:
-            self.nft.init_ban_chain()
-            for ip, _ in self.db.get_active_bans():
-                self.nft.ban_ip(ip, duration=0)
+        if not self.dry_run and not self.nft.rebuild(self.db.get_active_bans()):
+            sys.exit(1)
 
         # Start unban thread
         unban_thread = threading.Thread(target=self._unban_loop, daemon=True)
