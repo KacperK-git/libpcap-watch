@@ -46,7 +46,7 @@ def get_default_interface() -> str:
         if "dev" in parts:
             return parts[parts.index("dev") + 1]
     except Exception as e:
-        print(f"[{timestamp()}] ERROR determining default interface: {e}", file=sys.stderr)
+        raise RuntimeError(f"Could not determine default interface: {e}") from e
     raise RuntimeError("Could not determine default interface")
 
 
@@ -62,7 +62,7 @@ def get_interface_ip(interface: str) -> str:
             if line.startswith("inet "):
                 return line.split()[1].split("/")[0]
     except Exception as e:
-        print(f"[{timestamp()}] ERROR determining IP for {interface}: {e}", file=sys.stderr)
+        raise RuntimeError(f"Could not determine IPv4 address of interface {interface}: {e}") from e
     raise RuntimeError(f"No IPv4 address found on interface {interface}")
 
 
@@ -167,8 +167,8 @@ def load_config(config_path: str) -> dict:
         return default_config
 
 
-def start_ping_listener(socket_path: str, stop_event: threading.Event):
-    """Starts a non-blocking background thread to reply to libpcap-manage ping requests."""
+def start_ping_listener(socket_path: str, stop_event: threading.Event, get_status):
+    """Starts a non-blocking background thread to reply to libpcap-manage ping requests with get_status()."""
     if os.path.exists(socket_path):
         try:
             os.unlink(socket_path)
@@ -184,14 +184,18 @@ def start_ping_listener(socket_path: str, stop_event: threading.Event):
             while not stop_event.is_set():
                 try:
                     conn, _ = s.accept()
-                    with conn:
-                        data = conn.recv(1024)
-                        if data == b"ping":
-                            conn.sendall(b"pong!")
                 except socket.timeout:
                     continue
-                except Exception:
-                    break
+                except OSError:
+                    stop_event.wait(1)
+                    continue
+                try:
+                    with conn:
+                        conn.settimeout(1.0)  # A silent client must not block the others
+                        if conn.recv(1024) == b"ping":
+                            conn.sendall(get_status().encode())
+                except OSError:
+                    pass  # The client hung up or stayed silent
         # Clean up socket file on thread exit
         if os.path.exists(socket_path):
             try:
@@ -586,7 +590,7 @@ class PacketSniffer(threading.Thread):
     """Background thread running Scapy capture. Pushes events to a Queue to prevent blocking."""
 
     def __init__(self, config: CaptureConfig, packet_queue: queue.Queue, stop_event: threading.Event):
-        super().__init__(daemon=True)
+        super().__init__(name="Capture", daemon=True)
         self.config = config
         self.packet_queue = packet_queue
         self.stop_event = stop_event
@@ -647,7 +651,8 @@ class NetWatch:
         self._shutdown_event = threading.Event()
         self.packet_queue: queue.Queue = queue.Queue(maxsize=10000)
 
-        config = load_config(args.config)
+        self.args = args
+        self.config = config = load_config(args.config)
         self.poll_interval = config.get("poll_interval", 1)
         self.unban_check_interval = config.get("unban_check_interval", 60)
         self.memory_prune_interval = config.get("memory_prune_interval", 900)
@@ -663,34 +668,6 @@ class NetWatch:
 
         self.protected_ips = get_protected_ips()
 
-        # Setup Capture Interfaces
-        if args.interface:
-            interfaces = args.interface
-        elif config.get("interfaces"):
-            interfaces = config["interfaces"]
-        else:
-            interfaces = [get_default_interface()]
-
-        # Setup Destination IPs
-        if args.all_destinations or config.get("filter_all_destinations"):
-            dest_ips = []
-            filter_all = True
-        elif args.dest_ip:
-            dest_ips = args.dest_ip
-            filter_all = False
-        elif config.get("destination_ips"):
-            dest_ips = config["destination_ips"]
-            filter_all = False
-        else:
-            dest_ips = [get_interface_ip(interfaces[0])]
-            filter_all = False
-
-        self.capture_config = CaptureConfig(
-            interfaces=interfaces,
-            destination_ips=dest_ips,
-            filter_all_destinations=filter_all
-        )
-
         # Initialize engines
         self.nft = NftablesManager(dry_run=self.dry_run)
         self.ban_lock = threading.Lock()  # Keeps database and firewall changes of both threads in step
@@ -705,6 +682,56 @@ class NetWatch:
             self.decision_log = DecisionLogger(config["history_db_path"], dry_run=False)
         else:
             self.decision_log = NoopDecisionLogger()
+
+        # Health state, reported by 'libpcap-manage ping'
+        self.workers: list[threading.Thread] = []
+        self.capturing = False
+        self.last_loop = time.monotonic()
+
+    def _resolve_capture_config(self) -> CaptureConfig:
+        """Determine what to capture. Raises RuntimeError while the network is not ready."""
+        args, config = self.args, self.config
+
+        # Setup Capture Interfaces
+        if args.interface:
+            interfaces = args.interface
+        elif config.get("interfaces"):
+            interfaces = config["interfaces"]
+        else:
+            interfaces = [get_default_interface()]
+
+        # Setup Destination IPs
+        if args.all_destinations or config.get("filter_all_destinations"):
+            return CaptureConfig(interfaces, [], filter_all_destinations=True)
+        dest_ips = args.dest_ip or config.get("destination_ips") or [get_interface_ip(interfaces[0])]
+        return CaptureConfig(interfaces, dest_ips)
+
+    def _wait_for_network(self):
+        """Return the capture config, or None on shutdown. At boot the service can start before the network is up."""
+        problem = None
+        while not self._shutdown_event.is_set():
+            try:
+                return self._resolve_capture_config()
+            except RuntimeError as e:
+                if str(e) != problem:
+                    problem = str(e)
+                    self._log(f"Waiting for the network: {problem}", force=True)
+                self._shutdown_event.wait(5)
+        return None
+
+    def _dead_workers(self) -> list[str]:
+        return [worker.name for worker in self.workers if not worker.is_alive()]
+
+    def health(self) -> str:
+        """Returns 'pong!' only if packets are really being captured and processed, otherwise the problem."""
+        dead = self._dead_workers()
+        if dead:
+            return f"thread stopped working: {', '.join(dead)}"
+        if not self.capturing:
+            return "waiting for the network, bans are enforced but nothing is detected yet"
+        if time.monotonic() - self.last_loop > 30:
+            return "packet processing is stalled"
+        return "pong!"
 
     def _log(self, msg: str, force: bool = False):
         if not self.silent or force:
@@ -779,72 +806,94 @@ class NetWatch:
         finally:
             unban_db.close()
 
-    def run(self):
+    def run(self) -> int:
+        """Run until shutdown. Returns the process exit code."""
         if not self.dry_run and os.geteuid() != 0:
             print("libpcap-watch must be run as root to capture packets and manage nftables. Use --dry-run to test.",
                   file=sys.stderr)
-            sys.exit(1)
+            return 1
 
         num_rules = self.rules_engine.load()
         self._log(f"Loaded {num_rules} intrusion detection rules.", force=True)
 
+        # Existing bans do not need the network, so they are enforced first
         if not self.dry_run:
             self._release_whitelisted()
             if not self.nft.rebuild(self.db.get_active_bans()):
-                sys.exit(1)
-
-        # Start unban thread
-        unban_thread = threading.Thread(target=self._unban_loop, daemon=True)
-        unban_thread.start()
-
-        # Start IPC Ping Listener (NEW)
-        socket_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "libpcap-watch.sock")
-        ipc_thread = start_ping_listener(socket_path, self._shutdown_event)
-
-        # Start Scapy capture thread
-        sniffer = PacketSniffer(self.capture_config, self.packet_queue, self._shutdown_event)
-        sniffer.start()
+                return 1
 
         def handle_shutdown(signum, frame):
-            self._log("Shutdown signal received. Stopping gracefully.", force=True)
             self._shutdown_event.set()
+            self._log("Shutdown signal received. Stopping gracefully.", force=True)
 
         signal.signal(signal.SIGTERM, handle_shutdown)
         signal.signal(signal.SIGINT, handle_shutdown)
 
-        self._log("libpcap-watch engine active and processing packet queue...", force=True)
+        # Start unban thread
+        unban_thread = threading.Thread(target=self._unban_loop, name="Unban", daemon=True)
+        unban_thread.start()
+        self.workers.append(unban_thread)
 
-        last_cleanup = time.time()
-        max_window = self.rules_engine.max_window()
+        # Start IPC Ping Listener. A dry run must not take over the socket of a running service.
+        if not self.dry_run:
+            socket_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "libpcap-watch.sock")
+            start_ping_listener(socket_path, self._shutdown_event, self.health)
 
         try:
-            while not self._shutdown_event.is_set():
-                try:
-                    # Pull packet event from queue: NOW EXPECTING 4 VALUES!
-                    src_ip, dport, scan_type, ts = self.packet_queue.get(timeout=1.0)
+            capture_config = self._wait_for_network()
+            if capture_config is None:
+                return 0
+            self.protected_ips = get_protected_ips()  # Own addresses may only be known now
 
-                    matched = self.rules_engine.evaluate(dport, scan_type)
-                    if matched:
-                        self._handle_matches(src_ip, dport, matched, ts)
-
-                except queue.Empty:
-                    pass
-                except Exception as e:
-                    print(f"[{timestamp()}] ERROR in packet processing loop: {e}", file=sys.stderr)
-
-                # Periodically prune expired hit histories from memory to prevent RAM bloat
-                if time.time() - last_cleanup > self.memory_prune_interval:
-                    self.hit_tracker.prune_expired(max_window)
-                    last_cleanup = time.time()
-
+            # Start Scapy capture thread
+            sniffer = PacketSniffer(capture_config, self.packet_queue, self._shutdown_event)
+            sniffer.start()
+            self.workers.append(sniffer)
+            self.last_loop = time.monotonic()
+            self.capturing = True
+            self._log("libpcap-watch engine active and processing packet queue...", force=True)
+            return self._process_packets()
         finally:
             self._log("Shutting down workers...", force=True)
             self._shutdown_event.set()
-            sniffer.join(timeout=5)
-            unban_thread.join(timeout=5)
+            for worker in self.workers:
+                worker.join(timeout=5)
             self.db.close()
             self.decision_log.shutdown()
             self._log("Shutdown complete.", force=True)
+
+    def _process_packets(self) -> int:
+        """Evaluate captured packets until shutdown (returns 0) or until a worker thread dies (returns 1)."""
+        last_cleanup = time.time()
+        max_window = self.rules_engine.max_window()
+
+        while not self._shutdown_event.is_set():
+            self.last_loop = time.monotonic()
+
+            # Without its workers the daemon would look alive but protect nothing, so let systemd restart it
+            dead = self._dead_workers()
+            if dead and not self._shutdown_event.is_set():
+                print(f"[{timestamp()}] CRITICAL: Exiting, thread stopped working: {', '.join(dead)}", file=sys.stderr)
+                return 1
+
+            try:
+                # Pull packet event from queue: NOW EXPECTING 4 VALUES!
+                src_ip, dport, scan_type, ts = self.packet_queue.get(timeout=1.0)
+
+                matched = self.rules_engine.evaluate(dport, scan_type)
+                if matched:
+                    self._handle_matches(src_ip, dport, matched, ts)
+
+            except queue.Empty:
+                pass
+            except Exception as e:
+                print(f"[{timestamp()}] ERROR in packet processing loop: {e}", file=sys.stderr)
+
+            # Periodically prune expired hit histories from memory to prevent RAM bloat
+            if time.time() - last_cleanup > self.memory_prune_interval:
+                self.hit_tracker.prune_expired(max_window)
+                last_cleanup = time.time()
+        return 0
 
 
 if __name__ == "__main__":
@@ -857,5 +906,8 @@ if __name__ == "__main__":
     parser.add_argument("--all-destinations", action="store_true", help="Do not restrict destination IP")
     args = parser.parse_args()
 
+    # systemd connects stdout to a pipe, where Python would otherwise hold log lines back until 8 KB are collected
+    sys.stdout.reconfigure(line_buffering=True)
+
     watcher = NetWatch(args)
-    watcher.run()
+    sys.exit(watcher.run())
