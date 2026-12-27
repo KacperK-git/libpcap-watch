@@ -1,21 +1,39 @@
 # libpcap-watch
 
-A real-time Network Intrusion Prevention System (IPS) for Linux. libpcap-watch captures ingress network traffic using exact kernel-level BPF filters via Scapy, evaluates packet headers against dynamic intrusion detection rules, and shunts malicious attackers at Layer 4 using hardware-efficient nftables sets.
+[![tests](https://github.com/KacperK-git/libpcap-watch/actions/workflows/tests.yml/badge.svg)](https://github.com/KacperK-git/libpcap-watch/actions/workflows/tests.yml)
+
+A real-time Network Intrusion Prevention System (IPS) for Linux. libpcap-watch captures suspicious TCP packets with a kernel-level BPF filter via Scapy, evaluates their headers against configurable detection rules, and blocks attackers with nftables sets.
+
+> [!IMPORTANT]
+> **Review `rules.json` before you enable the service.** The included rules are strict: a single packet to a trap port (for example Telnet, RDP, MySQL or Redis) means a 90 day ban.
+> * Remove the ports of every service you offer to the public. Otherwise its first visitor is banned.
+> * If your own IP address is static, add it to `whitelist_ips`, so that you cannot lock yourself out.
+> * Try it with `--dry-run` first.
 
 ---
 
 ## Key Features
 
-* **Zero-Overhead BPF Filtering:** Constructs precise Berkeley Packet Filters (BPF) so the kernel only passes half-open SYNs and illegal TCP flag combinations (NULL, FIN, XMAS) to user space. Clean, established traffic is never processed by Python.
-* **Dynamic Kernel Netfilter Engine:** Automatically builds and manages dedicated nftables tables, chains, and sets (`pcap_banned_ipv4` and `pcap_banned_ipv6`) with native hardware timeout flags.
-* **Multi-Vector Threat Detection:**
-    * **Stealth & Evasion Scans:** Instant detection of Nmap NULL, FIN, XMAS, and SYN-FIN anomalies.
-    * **Horizontal Port Scans:** Catches aggressive and slow sweeps across distinct ports.
-    * **Brute-Force & Floods:** Mitigates SSH brute-force attempts and Web SYN floods.
-    * **Honeypot Traps:** Instant permanent or long-term bans for touching legacy, admin, or IoT ports (Telnet, SMB, RDP, VNC, ADB, Mirai vectors).
-* **Pure In-Memory Hit Tracking:** Utilizes a high-performance Python engine (`collections.defaultdict` and `deque`) with lazy left-popping for O(1) packet hit evaluation and port-scan tracking, scaling throughput to millions of packets per second without disk I/O bottlenecks.
-* **Persistent SQLite & Audit Logging:** Active network bans and historical audit telemetry are safely committed to an optimized SQLite database (WAL mode) to ensure firewall states survive server reboots.
-* **Dedicated Management CLI:** Includes `libpcap-manage.py` for live auditing, kernel-to-database synchronization, telemetry extraction, process health pings, and unbanning.
+* **Kernel-Side Filtering:** A BPF filter only passes half-open SYNs and illegal TCP flag combinations (NULL, FIN, XMAS, SYN-FIN) to user space. Established traffic is never processed by Python. IPv4 and IPv6 are both covered.
+* **Dedicated nftables Table:** Bans live in the sets `pcap_banned_v4` and `pcap_banned_v6` of the separate table `inet pcap_watch`, with a kernel timer for every ban. Other firewall rules (UFW, Docker, Fail2ban) are not touched.
+* **Threat Detection:**
+    * **Stealth & Evasion Scans:** Nmap NULL, FIN, XMAS, and SYN-FIN packets.
+    * **Port Scans:** Fast and slow sweeps across many distinct ports.
+    * **Connection Floods:** Unusually many connection attempts to SSH, web, mail or VPN ports.
+    * **Honeypot Traps:** Long-term bans for touching legacy, admin, database or IoT ports.
+* **Protection Against False Bans:** The host itself, its gateways, its DNS servers and well-known public resolvers are never banned. Replies to connections opened by the host or its containers always pass, even from a banned address.
+* **Bounded In-Memory Hit Tracking:** Constant effort per packet and a fixed upper limit of tracked addresses.
+* **Persistent Bans & Audit Log:** Active bans and the history are stored in SQLite. Bans are restored in one step after a restart or reboot, before the network is needed.
+* **Self-Repair:** The firewall table is rebuilt if another tool removes it. If the capture stops working, the daemon exits with an error so that systemd restarts it.
+* **Management CLI:** `libpcap-manage.py` lists, tests, repairs and removes bans, and provides metrics for monitoring.
+
+### Limitations
+
+* Only TCP is analyzed. Bans block all traffic of an address.
+* It counts connection attempts, not failed logins. For login-based protection, combine it with tools such as Fail2ban or CrowdSec.
+* The sender of a single packet can be forged. The addresses listed above are protected against that, but somebody could still get another address banned.
+* IPv6 bans apply to single addresses, so an attacker who owns a whole prefix can switch to another one.
+* If several interfaces are monitored and only one of them fails, the capture continues on the others without a warning.
 
 ---
 
@@ -36,13 +54,13 @@ A real-time Network Intrusion Prevention System (IPS) for Linux. libpcap-watch c
 │ Evaluates packet vs. rules.json          │
 └────────────────────┬─────────────────────┘
                      │
-          Match Threshold Exceeded?
+             Threshold Reached?
                      │
          ┌───────────┴───────────┐
          ▼ (Yes)                 ▼ (No)
 ┌──────────────────────┐  ┌──────────────────────┐
-│ Add to nftables Set  │  │ Append Hit to Pure   │
-│ & SQLite Ban DB      │  │ In-Memory RAM Engine │
+│ Add to SQLite Ban DB │  │ Remember Hit in      │
+│ & nftables Set       │  │ Memory               │
 └──────────────────────┘  └──────────────────────┘
 ```
 
@@ -51,78 +69,58 @@ A real-time Network Intrusion Prevention System (IPS) for Linux. libpcap-watch c
 ## Prerequisites & Installation
 
 ### System Requirements
-* **Linux OS** with a modern kernel supporting nftables.
-* **Python 3.9+**
-* **Root / Sudo Privileges** (Required for raw packet capture and firewall manipulation).
 
-### 1. Download and Locate
-Download or clone this repository to your preferred system directory (for permanent deployment, `/usr/local/libpcap-watch` is recommended).
+* **Linux** with nftables and iproute2. Per-IP traffic statistics need nftables 0.9.5 and kernel 5.7 or newer. Older systems get the same protection without them.
+* **Python 3.9+** with **Scapy**, and **libpcap**
+* **systemd** to run it as a service
+* **Root privileges** for packet capture and firewall changes
 
-### 2. Install Dependencies
-The engine requires scapy in your Python environment and the userland nftables package installed on your host system.
+It is in use on Debian 12 (kernel 6.1, nftables 1.0.6, Python 3.11, Scapy 2.5.0). The automated tests run on Debian 12 and 13 and on Ubuntu 22.04, 24.04 and 26.04. The badge at the top shows the current result.
+
+### 1. Install Dependencies
 
 ```bash
 # Debian / Ubuntu
-sudo apt update && sudo apt install -y nftables python3-pip
-pip install scapy
+sudo apt update && sudo apt install -y git nftables iproute2 libpcap0.8 python3 python3-scapy
 
-# RHEL / Fedora / Rocky Linux
-sudo dnf install -y nftables python3-pip
-pip install scapy
+# Fedora, or RHEL / Rocky Linux with the EPEL repository (not tested)
+sudo dnf install -y git nftables iproute libpcap python3 python3-scapy
 ```
 
-### 3. Make Scripts Executable
-Navigate to your deployment directory and apply execution permissions to the core scripts:
+Use the packages of your distribution rather than `pip`. The service runs with the system's Python, and current distributions block `pip install` outside of virtual environments.
+
+### 2. Download
 
 ```bash
-chmod +x libpcap-watch.py libpcap-manage.py
+sudo git clone https://github.com/KacperK-git/libpcap-watch.git /usr/local/libpcap-watch
+cd /usr/local/libpcap-watch
+```
+
+### 3. Review and Try the Rules
+
+Adjust the rules as described under [Configuration](#configuration), check them, and watch what would be banned:
+
+```bash
+sudo ./libpcap-watch.py --check-config
+sudo ./libpcap-watch.py --dry-run
 ```
 
 ---
 
 ## Systemd Service Deployment
 
-For production environments, libpcap-watch should be managed as a background system service to ensure continuous monitoring and automatic restart on failure.
-
-### 1. Create the Service File
-Create a new systemd unit file at `/etc/systemd/system/libpcap-watch.service`:
-
-```ini
-[Unit]
-Description=Libpcap Watch - L4 Network Sniffer
-After=network.target
-Wants=network.target
-
-[Service]
-Type=simple
-User=root
-WorkingDirectory=/usr/local/libpcap-watch
-ExecStart=/usr/bin/python3 /usr/local/libpcap-watch/libpcap-watch.py
-Restart=always
-RestartSec=15
-
-# Elevated privileges are mandatory for libpcap raw socket sniffing & netfilter controls
-NoNewPrivileges=no
-
-[Install]
-WantedBy=multi-user.target
-```
-
-*Note: Update WorkingDirectory and ExecStart if you installed the repository in a location other than /usr/local/libpcap-watch.*
-
-### 2. Enable and Start the Daemon
-Reload the systemd manager configuration, enable the service to start on boot, and initiate the daemon:
-
 ```bash
+sudo cp systemd/libpcap-watch.service /etc/systemd/system/
 sudo systemctl daemon-reload
 sudo systemctl enable --now libpcap-watch
 ```
 
-### 3. Verify Service Status
-Check the logs to confirm the packet sniffer is actively capturing traffic:
+*Note: Update WorkingDirectory and ExecStart if you installed the repository in a location other than /usr/local/libpcap-watch.*
+
+Verify that it is working:
 
 ```bash
-sudo systemctl status libpcap-watch
+sudo ./libpcap-manage.py ping
 sudo journalctl -u libpcap-watch -f
 ```
 
@@ -130,46 +128,66 @@ sudo journalctl -u libpcap-watch -f
 
 ## Configuration
 
-The suite is configured via two primary JSON files: `libpcap-config.json` for core engine and memory parameters, and `rules.json` for dynamic intrusion detection rules.
+Settings are read when the daemon starts. After a change, check them and restart the service:
+
+```bash
+sudo ./libpcap-watch.py --check-config && sudo systemctl restart libpcap-watch
+```
+
+The daemon does not start with an invalid configuration or invalid rules. The log lists every mistake.
 
 ### System Settings (`libpcap-config.json`)
-Core operational timers and capture interfaces can be modified without altering the Python script:
+
+This file is optional and ignored by git, so updates never touch it. Create it next to the scripts with only the settings you want to change. These are all settings with their defaults:
 
 ```json
 {
-  "poll_interval": 1,
-  "unban_check_interval": 60,
-  "memory_prune_interval": 900,
   "interfaces": [],
   "destination_ips": [],
   "filter_all_destinations": false,
-  "history_db_enable": true
+  "whitelist_ips": [
+    "127.0.0.0/8", "::1/128",
+    "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16",
+    "fc00::/7", "fe80::/10"
+  ],
+  "rules_file": "rules.json",
+  "db_path": "libpcap-watch.db",
+  "history_db_path": "libpcap-watch-history.db",
+  "history_db_enable": true,
+  "unban_check_interval": 60,
+  "memory_prune_interval": 900,
+  "poll_interval": 1
 }
 ```
 
-* `memory_prune_interval`: Background garbage collection interval (in seconds) that sweeps RAM and deletes idle IP hit queues to prevent memory creep over extended uptimes.
-* `unban_check_interval`: Frequency (in seconds) at which the engine queries SQLite to expire old bans and evicts them from kernel netfilter sets.
-* `poll_interval`: Internal timeout loop speed for queue event processing.
+* `interfaces`: Interfaces to monitor. Empty: the interface of the default route.
+* `destination_ips`: Only packets to these addresses are analyzed. Empty: all addresses of the monitored interfaces, including ones that are added later.
+* `filter_all_destinations`: Analyze packets to any destination, for example on a router.
+* `whitelist_ips`: Addresses and networks that are never banned. **Your list replaces the default list**, so repeat the entries above that you want to keep. Existing bans of whitelisted addresses are lifted at the next start.
+* `rules_file`, `db_path`, `history_db_path`: Relative paths start at the folder of the configuration file.
+* `history_db_enable`: Record all bans and unbans for the `history` command and the statistics.
+* `unban_check_interval`: Seconds between checks for expired bans, a damaged firewall table and changed addresses.
+* `memory_prune_interval`: Seconds between cleanups of inactive addresses in memory.
+* `poll_interval`: Longest wait for the next packet in seconds, which also affects how fast the daemon stops (0.1 to 5).
 
 ### Detection Rules (`rules.json`)
-You can modify detection thresholds, time windows, and ban durations on the fly.
+
+To use your own rules without conflicts during updates, copy the file and point to the copy. Files ending in `.local.json` are ignored by git:
+
+```bash
+sudo cp rules.json rules.local.json
+echo '{"rules_file": "rules.local.json"}' | sudo tee libpcap-config.json
+```
 
 #### Example Rule Structure
 ```json
 [
   {
-    "type": "stealth_anomaly",
-    "threshold": 1,
-    "window": 60,
-    "ban_duration": 7776000,
-    "description": "Nmap Stealth/Evasion Scan (NULL, FIN, XMAS, SYN-FIN) - Instant Ban"
-  },
-  {
     "type": "port_scan",
     "threshold": 5,
     "window": 15,
     "ban_duration": 7776000,
-    "description": "Aggressive Horizontal Port Scan (>5 distinct ports hit within 15s)"
+    "description": "Fast Port Scan (5+ distinct ports hit within 15s)"
   },
   {
     "type": "port_rate",
@@ -177,90 +195,101 @@ You can modify detection thresholds, time windows, and ban durations on the fly.
     "threshold": 10,
     "window": 60,
     "ban_duration": 7776000,
-    "description": "SSH Brute Force Attempt (>10 connection attempts in 60s)"
-  },
-  {
-    "type": "honeypot_port",
-    "ports": [23, 2323, 445, 139, 3389, 5900, 21],
-    "threshold": 1,
-    "window": 60,
-    "ban_duration": 7776000,
-    "description": "Honeypot Trap: Legacy/Admin Protocols (Telnet, SMB, RDP, VNC, FTP)"
+    "description": "High SSH Connection Rate (10+ attempts in 60s)"
   }
 ]
 ```
 
+* `threshold`: The ban is issued when this number is reached.
+* `window`: Period in seconds in which hits are counted.
+* `ban_duration`: Length of the ban in seconds, or `0` for a permanent ban.
+* `ports`: Required for `port_rate` and `honeypot_port`.
+
 #### Rule Types
-* `stealth_anomaly`: Triggers on TCP flag manipulations (e.g., zero flags set, FIN only, XMAS tree).
-* `port_scan`: Tracks unique destination ports accessed by a single IP within the defined time window.
-* `port_rate`: Tracks the total volume of connection attempts to specific target ports (useful for brute-force mitigation).
-* `honeypot_port`: Immediate trap ports. A single packet to these ports initiates an immediate ban.
+* `stealth_anomaly`: Counts packets with illegal TCP flag combinations (no flags, FIN only, XMAS, SYN-FIN).
+* `port_scan`: Counts the distinct destination ports accessed by one address.
+* `port_rate`: Counts connection attempts to the given ports. Repeated attempts of a client that gets no answer count as well.
+* `honeypot_port`: Counts packets to trap ports. With a threshold of 1, a single packet leads to a ban.
 
 ---
 
 ## Usage
 
 ### Command-Line Arguments
-If running the script directly from the terminal instead of via systemd, you can use the following arguments:
 
-* `--dry-run`: Simulate packet detection and rule matching without writing to nftables or disk databases. Perfect for testing.
-* `--silent`: Suppress standard stdout logs; only print critical alerts and errors.
-* `--interface <iface>`: Explicitly define which network interface(s) to sniff (can be repeated for multi-homed systems).
-* `--dest-ip <ip>`: Define specific target IP addresses to filter (can be repeated).
-* `--all-destinations`: Remove destination IP restrictions and analyze all passing ingress traffic.
-* `--config <path>`: Point to a custom JSON configuration file (defaults to libpcap-config.json).
+* `--check-config`: Check the configuration and rules, then exit.
+* `--dry-run`: Only report what would be banned. Neither the firewall nor the databases are changed, so it can run beside the service.
+* `--silent`: Reduce the output to alerts, errors and important events.
+* `--interface <iface>`: Interface to monitor (can be repeated).
+* `--dest-ip <ip>`: Destination address to monitor (can be repeated).
+* `--all-destinations`: Analyze packets to any destination.
+* `--config <path>`: Use another configuration file (default: `libpcap-config.json`).
 
 ---
 
 ## Management CLI (libpcap-manage.py)
 
-The suite includes a management tool to inspect kernel firewall states, view shunted bandwidth, and manage banned IPs.
+All commands return `0` on success, `1` if they found a problem or failed, and `2` for invalid arguments. With a configuration file in another place, put `--config <path>` in front of the command.
 
-### List Active Bans
-Display all currently active bans, remaining timeout durations, and net growth metrics over the last 24 hours:
 ```bash
+# Active bans, remaining time and growth over the last 24 hours
 sudo ./libpcap-manage.py list
-```
 
-### Show Attack Telemetry & Statistics
-View total dropped packets, saved hardware bandwidth, and top attack vectors:
-```bash
+# Dropped packets in total and per address, counted since the daemon was started
 sudo ./libpcap-manage.py stats --top 10
-```
 
-### Test / Query an IP Address
-Check if an IP is currently tracked in the working cache or actively dropped inside the kernel netfilter engine:
-```bash
+# Is this address banned, in the database and in the kernel?
 sudo ./libpcap-manage.py test 192.0.2.45
-```
 
-### Unban an IP Address
-Force-remove an IP from both the working SQLite cache and the live kernel nftables set:
-```bash
+# Remove a ban. This also works for addresses that are only blocked in the kernel
 sudo ./libpcap-manage.py unban 192.0.2.45
-```
 
-### Check Firewall Synchronization
-Verify consistency between the in-memory SQLite database and kernel nftables sets. If discrepancies exist, repair them automatically:
-```bash
-# Audit state
+# Compare the database with the firewall, and repair differences
 sudo ./libpcap-manage.py sync
-
-# Auto-repair orphan rules or missing netfilter elements
 sudo ./libpcap-manage.py sync --repair
-```
 
-### View Attack History
-Extract raw telemetry logs from the historical database for a specified time window:
-```bash
+# Bans and unbans of the last hours
 sudo ./libpcap-manage.py history --hours 6
 ```
 
-### Ping the Daemon
-Verify that the core packet-sniffing process is alive and responsive via IPC socket communication:
+### Monitoring
+
+`ping` only succeeds if packets are really being captured and processed. Otherwise it prints the reason and returns `1`:
 ```bash
 ./libpcap-manage.py ping
 ```
+
+`json` prints metrics for tools like Zabbix, Prometheus or Grafana. The rates are averages per hour over the last 24 hours. All values come from the databases, use `sync` to check the firewall itself:
+```bash
+./libpcap-manage.py json
+```
+```json
+{"active_bans": 24804, "ipv4_bans": 24804, "ipv6_bans": 0, "persistent_bans": 0, "ban_rate_24h": 11.38, "unban_rate_24h": 12.25, "net_growth_rate": -0.88, "total_historical_bans": 59956}
+```
+
+---
+
+## Updating
+
+```bash
+cd /usr/local/libpcap-watch
+sudo git pull
+sudo ./libpcap-watch.py --check-config && sudo systemctl restart libpcap-watch
+```
+
+Existing bans stay active during the restart, and databases of older versions keep working.
+
+**Going back to a version from before December 2026** needs one extra step, because old versions cannot take over the new firewall table: stop the service, run `sudo nft delete table inet pcap_watch`, then start the old version.
+
+---
+
+## Tests
+
+```bash
+sudo python3 tests/test_libpcap_watch.py
+```
+
+The tests use real nftables rules and real packets, but only in a temporary network namespace. The firewall, the service and the databases of the host are not touched, so they can also be run on a live server before an update.
 
 ---
 

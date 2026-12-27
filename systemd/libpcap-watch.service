@@ -1,0 +1,17 @@
+[Unit]
+Description=Libpcap Watch - L4 Network Sniffer
+# Bans are enforced before the network is up, and the daemon waits for the network by itself.
+# nftables.service usually starts with "flush ruleset", so it has to come first.
+After=nftables.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/usr/local/libpcap-watch
+ExecStart=/usr/bin/python3 /usr/local/libpcap-watch/libpcap-watch.py
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target
