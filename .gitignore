@@ -4,3 +4,7 @@
 *.sock
 __pycache__/
 .idea/
+
+# Settings of this machine
+libpcap-config.json
+*.local.json

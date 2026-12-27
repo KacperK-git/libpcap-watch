@@ -36,34 +36,26 @@ class CaptureConfig:
 
 
 def get_default_interface() -> str:
-    """Find the network interface associated with the default IPv4 route."""
+    """Find the network interface associated with the default route. IPv6 is only used without an IPv4 route."""
     try:
-        result = subprocess.run(
-            ["ip", "route", "show", "default"],
-            capture_output=True, text=True, check=True
-        )
-        parts = result.stdout.split()
-        if "dev" in parts:
-            return parts[parts.index("dev") + 1]
-    except Exception as e:
+        for family in ("-4", "-6"):
+            parts = subprocess.run(["ip", family, "route", "show", "default"], capture_output=True, text=True).stdout.split()
+            if "dev" in parts:
+                return parts[parts.index("dev") + 1]
+    except OSError as e:
         raise RuntimeError(f"Could not determine default interface: {e}") from e
     raise RuntimeError("Could not determine default interface")
 
 
-def get_interface_ip(interface: str) -> str:
-    """Return the primary IPv4 address assigned to an interface."""
+def get_addresses(interface: str = None) -> list[str]:
+    """Return the IPv4 and IPv6 addresses of an interface, or of the whole host."""
+    command = ["ip", "-o", "addr", "show"] + (["dev", interface] if interface else [])
     try:
-        result = subprocess.run(
-            ["ip", "-4", "addr", "show", "dev", interface],
-            capture_output=True, text=True, check=True
-        )
-        for line in result.stdout.splitlines():
-            line = line.strip()
-            if line.startswith("inet "):
-                return line.split()[1].split("/")[0]
-    except Exception as e:
-        raise RuntimeError(f"Could not determine IPv4 address of interface {interface}: {e}") from e
-    raise RuntimeError(f"No IPv4 address found on interface {interface}")
+        result = subprocess.run(command, capture_output=True, text=True, check=True)
+    except (OSError, subprocess.CalledProcessError) as e:
+        raise RuntimeError(f"Could not determine addresses of {interface or 'this host'}: {e}") from e
+    lines = [line.split() for line in result.stdout.splitlines()]
+    return [fields[3].split("/")[0] for fields in lines if len(fields) > 3 and fields[2] in ("inet", "inet6")]
 
 
 def get_protected_ips() -> set[str]:
@@ -77,14 +69,11 @@ def get_protected_ips() -> set[str]:
         "9.9.9.9", "149.112.112.112", "2620:fe::fe", "2620:fe::9",             # Quad9
     }
     try:
-        for line in subprocess.run(["ip", "-o", "addr"], capture_output=True, text=True).stdout.splitlines():
-            fields = line.split()
-            if len(fields) > 3 and fields[2] in ("inet", "inet6"):
-                protected.add(fields[3].split("/")[0])
+        protected.update(get_addresses())
         for family in ("-4", "-6"):
             route = subprocess.run(["ip", family, "route", "show", "default"], capture_output=True, text=True).stdout.split()
             protected.update(route[i + 1] for i, word in enumerate(route[:-1]) if word == "via")
-    except OSError as e:
+    except (OSError, RuntimeError) as e:
         print(f"[{timestamp()}] WARNING: Could not determine own addresses: {e}", file=sys.stderr)
 
     # With systemd-resolved, resolv.conf only names a local stub. The second file has the real servers.
@@ -99,39 +88,99 @@ def get_protected_ips() -> set[str]:
 
 def build_bpf_filter(config: CaptureConfig) -> str:
     """
-    Construct a kernel-level BPF filter using exact integer constants
-    to ensure 100% compatibility across all libpcap versions, explicitly
-    supporting both IPv4 and IPv6 protocol families.
+    Construct a kernel-level BPF filter that only lets suspicious TCP flag combinations through.
+
+    The tcp[] accessor of libpcap never matches IPv6. There the flags are read from their fixed position
+    instead: 13 bytes into the TCP header, which follows the 40 bytes of the IPv6 header. TCP behind IPv6
+    extension headers is not covered, neither normal clients nor common scanners send that.
     """
-    # 1. Standard Half-Open SYN (SYN set, ACK not set)
-    syn_scan = "tcp[tcpflags] & (tcp-syn|tcp-ack) == tcp-syn"
+    def attack_vectors(flags: str) -> str:
+        return " or ".join((
+            f"({flags} & (tcp-syn|tcp-ack) == tcp-syn)",  # Standard Half-Open SYN (SYN set, ACK not set)
+            f"({flags} == 0)",                            # NULL Scan (-sN: Zero flags set)
+            f"({flags} == 1)",                            # FIN Scan (-sF: Only FIN set without ACK)
+            f"({flags} == 41)",                           # XMAS Scan (-sX: FIN 1 + PSH 8 + URG 32)
+            f"({flags} & 3 == 3)",                        # SYN-FIN Anomaly (SYN 2 + FIN 1)
+        ))
 
-    # 2. NULL Scan (-sN: Zero flags set)
-    null_scan = "tcp[tcpflags] == 0"
-
-    # 3. FIN Scan (-sF: Only FIN set without ACK) -> FIN is 1
-    fin_scan = "tcp[tcpflags] == 1"
-
-    # 4. XMAS Scan (-sX: FIN + PSH + URG set) -> 1 + 8 + 32 = 41
-    xmas_scan = "tcp[tcpflags] == 41"
-
-    # 5. SYN-FIN Anomaly -> SYN (2) + FIN (1) = 3. Both must be set.
-    syn_fin = "tcp[tcpflags] & 3 == 3"
-
-    # Combine all attack vectors into a single logic block
-    tcp_logic = f"({syn_scan}) or ({null_scan}) or ({fin_scan}) or ({xmas_scan}) or ({syn_fin})"
-
-    # Wrap with explicit IPv4 and IPv6 protocol qualifiers to ensure full compatibility
-    attack_vectors = f"(ip and ({tcp_logic})) or (ip6 and ({tcp_logic}))"
+    attack_filter = f"(ip and ({attack_vectors('tcp[tcpflags]')})) or (ip6 and ip6[6] == 6 and ({attack_vectors('ip6[53]')}))"
 
     if config.filter_all_destinations or not config.destination_ips:
-        return attack_vectors
+        return attack_filter
 
     destinations = " or ".join(f"dst host {ip}" for ip in config.destination_ips)
-    return f"({attack_vectors}) and ({destinations})"
+    return f"({attack_filter}) and ({destinations})"
 
 
-def load_config(config_path: str) -> dict:
+class ConfigError(Exception):
+    """The configuration or the rules contain mistakes."""
+
+    def __init__(self, path: str, problems: list[str]):
+        super().__init__(f"{path} is not valid:" + "".join(f"\n  - {problem}" for problem in problems))
+
+
+def load_json(path: str):
+    try:
+        with open(path, "r") as f:
+            return json.load(f)
+    except (OSError, ValueError) as e:
+        raise ConfigError(path, [str(e)]) from e
+
+
+def is_number(value) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def is_text(value) -> bool:
+    return isinstance(value, str) and value != ""
+
+
+def is_network(value) -> bool:
+    try:
+        return is_text(value) and bool(ipaddress.ip_network(value, strict=False))
+    except ValueError:
+        return False
+
+
+def find_config_problems(config) -> list[str]:
+    """Check the user's settings. A mistake must not silently disable something like the whitelist."""
+    if not isinstance(config, dict):
+        return ["the file must contain a JSON object"]
+
+    settings = {
+        "poll_interval": (is_number, "a number of seconds"),
+        "unban_check_interval": (lambda v: is_number(v) and v > 0, "a number of seconds above 0"),
+        "memory_prune_interval": (is_number, "a number of seconds"),
+        "filter_all_destinations": (lambda v: isinstance(v, bool), "true or false"),
+        "history_db_enable": (lambda v: isinstance(v, bool), "true or false"),
+        "rules_file": (is_text, "a file path"),
+        "db_path": (is_text, "a file path"),
+        "history_db_path": (is_text, "a file path"),
+    }
+    lists = {
+        "interfaces": (is_text, "an interface name"),
+        "destination_ips": (lambda v: is_network(v) and "/" not in v, "an IP address"),
+        "whitelist_ips": (is_network, "an IP address or network"),
+    }
+    problems = []
+    for key, value in config.items():
+        if key in settings:
+            is_valid, expected = settings[key]
+            if not is_valid(value):
+                problems.append(f"'{key}' must be {expected}, not {json.dumps(value)}")
+        elif key in lists:
+            is_valid, expected = lists[key]
+            if not isinstance(value, list):
+                problems.append(f"'{key}' must be a list, not {json.dumps(value)}")
+            else:
+                problems += [f"'{key}': {json.dumps(v)} is not {expected}" for v in value if not is_valid(v)]
+        else:
+            print(f"[{timestamp()}] WARNING: Unknown setting '{key}' in the config file is ignored.", file=sys.stderr)
+    return problems
+
+
+def load_config(config_path: str = None) -> dict:
+    """Load the given config file, or the one in the working directory or next to this script if there is one."""
     script_dir = os.path.dirname(os.path.abspath(__file__))
     default_config = {
         "poll_interval": 1,
@@ -147,6 +196,7 @@ def load_config(config_path: str) -> dict:
             "10.0.0.0/8",     # Private Class A
             "172.16.0.0/12",  # Private Class B
             "192.168.0.0/16", # Private Class C
+            "fc00::/7",       # Private IPv6
             "fe80::/10"       # Link-local IPv6
         ],
         "rules_file": os.path.join(script_dir, "rules.json"),
@@ -154,17 +204,25 @@ def load_config(config_path: str) -> dict:
         "history_db_path": os.path.join(script_dir, "libpcap-watch-history.db"),
     }
 
-    if not os.path.isfile(config_path):
-        print(f"[{timestamp()}] Config file '{config_path}' not found, using defaults.")
-        return default_config
+    if config_path is None:
+        candidates = ("libpcap-config.json", os.path.join(script_dir, "libpcap-config.json"))
+        config_path = next((path for path in candidates if os.path.isfile(path)), None)
+        if config_path is None:
+            print(f"[{timestamp()}] No config file found, using defaults.")
+            return default_config
 
-    try:
-        with open(config_path, "r") as f:
-            user_config = json.load(f)
-        return {**default_config, **user_config}
-    except Exception as e:
-        print(f"[{timestamp()}] ERROR reading config: {e}, using defaults.", file=sys.stderr)
-        return default_config
+    user_config = load_json(config_path)
+    problems = find_config_problems(user_config)
+    if problems:
+        raise ConfigError(config_path, problems)
+
+    config = {**default_config, **user_config}
+    folder = os.path.dirname(os.path.abspath(config_path))
+    for key in ("rules_file", "db_path", "history_db_path"):
+        config[key] = os.path.join(folder, config[key])  # Relative paths start at the config file
+    if "rules_file" in user_config and not os.path.isfile(config["rules_file"]):
+        raise ConfigError(config_path, [f"'rules_file' {config['rules_file']} does not exist"])
+    return config
 
 
 def start_ping_listener(socket_path: str, stop_event: threading.Event, get_status):
@@ -228,6 +286,7 @@ class DecisionLogger:
         self._worker.start()
 
     def _init_db(self):
+        os.makedirs(os.path.dirname(os.path.abspath(self.db_path)), exist_ok=True)
         conn = sqlite3.connect(self.db_path)
         conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("""
@@ -442,7 +501,7 @@ class InMemoryHitTracker:
             return len(ports)
 
         if rule_id not in rules:
-            rules[rule_id] = deque(maxlen=rule["threshold"])
+            rules[rule_id] = deque(maxlen=int(rule["threshold"]))
         times = rules[rule_id]
         times.append(ts)
         while times and times[0] <= cutoff:
@@ -468,7 +527,7 @@ class Database:
         if dry_run:
             self.conn = sqlite3.connect(":memory:")
         else:
-            os.makedirs(os.path.dirname(db_path), exist_ok=True)
+            os.makedirs(os.path.dirname(os.path.abspath(db_path)), exist_ok=True)
             self.conn = sqlite3.connect(db_path)
         self._init_schema()
 
@@ -520,6 +579,36 @@ class Database:
         return cur.fetchall()
 
 
+def find_rule_problems(rules) -> list[str]:
+    if not isinstance(rules, list):
+        return ["the file must contain a list of rules"]
+
+    fields = {
+        "threshold": (lambda v: is_number(v) and v >= 1 and float(v).is_integer(), "a whole number of 1 or more"),
+        "window": (lambda v: is_number(v) and v > 0, "a number of seconds above 0"),
+        "ban_duration": (is_number, "a number of seconds, or 0 for a permanent ban"),
+        "description": (is_text, "a text"),
+    }
+    port_list = (lambda v: isinstance(v, list) and v and all(isinstance(p, int) and 0 <= p <= 65535 for p in v),
+                 "a list of port numbers")
+    types = {"stealth_anomaly": {}, "port_scan": {}, "port_rate": {"ports": port_list}, "honeypot_port": {"ports": port_list}}
+
+    problems = []
+    for number, rule in enumerate(rules, start=1):
+        if not isinstance(rule, dict):
+            problems.append(f"rule {number} must be a JSON object")
+            continue
+        name = f"rule {number}" + (f" ({rule['description']})" if is_text(rule.get("description")) else "")
+        if rule.get("type") not in types:
+            problems.append(f"{name}: 'type' must be one of {', '.join(types)}")
+        for field, (is_valid, expected) in {**fields, **types.get(rule.get("type"), {})}.items():
+            if field not in rule:
+                problems.append(f"{name}: '{field}' is missing")
+            elif not is_valid(rule[field]):
+                problems.append(f"{name}: '{field}' must be {expected}, not {json.dumps(rule[field])}")
+    return problems
+
+
 class NetworkRuleEngine:
     """Evaluates network packet metadata against IDS rules."""
 
@@ -555,8 +644,10 @@ class NetworkRuleEngine:
                 }
             ]
         else:
-            with open(self.rules_file, "r") as f:
-                self.rules = json.load(f)
+            self.rules = load_json(self.rules_file)
+            problems = find_rule_problems(self.rules)
+            if problems:
+                raise ConfigError(self.rules_file, problems)
 
         return len(self.rules)
 
@@ -653,18 +744,13 @@ class NetWatch:
 
         self.args = args
         self.config = config = load_config(args.config)
-        self.poll_interval = config.get("poll_interval", 1)
-        self.unban_check_interval = config.get("unban_check_interval", 60)
-        self.memory_prune_interval = config.get("memory_prune_interval", 900)
+        # Longest wait for a packet, which also limits how soon a shutdown or a dead worker is noticed
+        self.poll_interval = min(max(config["poll_interval"], 0.1), 5)
+        self.unban_check_interval = config["unban_check_interval"]
+        self.memory_prune_interval = config["memory_prune_interval"]
 
-        # Parse whitelist networks
-        self.whitelist_networks = []
-        for net_str in config.get("whitelist_ips", []):
-            try:
-                # strict=False allows parsing "192.168.1.5/24" seamlessly into "192.168.1.0/24"
-                self.whitelist_networks.append(ipaddress.ip_network(net_str, strict=False))
-            except ValueError as e:
-                print(f"[{timestamp()}] WARNING: Invalid whitelist IP/subnet '{net_str}': {e}", file=sys.stderr)
+        # strict=False allows parsing "192.168.1.5/24" seamlessly into "192.168.1.0/24"
+        self.whitelist_networks = [ipaddress.ip_network(net, strict=False) for net in config["whitelist_ips"]]
 
         self.protected_ips = get_protected_ips()
 
@@ -685,25 +771,23 @@ class NetWatch:
 
         # Health state, reported by 'libpcap-manage ping'
         self.workers: list[threading.Thread] = []
-        self.capturing = False
+        self.sniffer = None
         self.last_loop = time.monotonic()
 
-    def _resolve_capture_config(self) -> CaptureConfig:
+    def _resolve_capture_config(self, interfaces: list[str] = None) -> CaptureConfig:
         """Determine what to capture. Raises RuntimeError while the network is not ready."""
         args, config = self.args, self.config
+        interfaces = interfaces or args.interface or config["interfaces"] or [get_default_interface()]
 
-        # Setup Capture Interfaces
-        if args.interface:
-            interfaces = args.interface
-        elif config.get("interfaces"):
-            interfaces = config["interfaces"]
-        else:
-            interfaces = [get_default_interface()]
-
-        # Setup Destination IPs
-        if args.all_destinations or config.get("filter_all_destinations"):
+        if args.all_destinations or config["filter_all_destinations"]:
             return CaptureConfig(interfaces, [], filter_all_destinations=True)
-        dest_ips = args.dest_ip or config.get("destination_ips") or [get_interface_ip(interfaces[0])]
+
+        dest_ips = args.dest_ip or config["destination_ips"]
+        if not dest_ips:
+            # Every address of every monitored interface. Link-local IPv6 is not reachable from the internet.
+            dest_ips = sorted({ip for name in interfaces for ip in get_addresses(name) if not ip.startswith("fe80:")})
+            if not dest_ips:
+                raise RuntimeError(f"No IP address found on {', '.join(interfaces)}")
         return CaptureConfig(interfaces, dest_ips)
 
     def _wait_for_network(self):
@@ -719,6 +803,26 @@ class NetWatch:
                 self._shutdown_event.wait(5)
         return None
 
+    def _start_capture(self, capture_config: CaptureConfig):
+        """Start the Scapy capture thread. A running one is replaced, it ends with its next packet."""
+        if self.sniffer:
+            self.sniffer.stop_event.set()
+            self.workers.remove(self.sniffer)
+        self.protected_ips = get_protected_ips()  # Own addresses may only be known now
+        self.sniffer = PacketSniffer(capture_config, self.packet_queue, threading.Event())
+        self.sniffer.start()
+        self.workers.append(self.sniffer)
+
+    def _follow_address_changes(self):
+        """Addresses can appear or change later, for example IPv6 often arrives after IPv4 at boot."""
+        try:
+            capture_config = self._resolve_capture_config(self.sniffer.config.interfaces)
+        except RuntimeError:
+            return  # The interface has no address right now. If it is gone, the capture thread ends by itself.
+        if capture_config != self.sniffer.config:
+            self._log("Addresses of this host have changed, restarting the capture.", force=True)
+            self._start_capture(capture_config)
+
     def _dead_workers(self) -> list[str]:
         return [worker.name for worker in self.workers if not worker.is_alive()]
 
@@ -727,7 +831,7 @@ class NetWatch:
         dead = self._dead_workers()
         if dead:
             return f"thread stopped working: {', '.join(dead)}"
-        if not self.capturing:
+        if not self.sniffer:
             return "waiting for the network, bans are enforced but nothing is detected yet"
         if time.monotonic() - self.last_loop > 30:
             return "packet processing is stalled"
@@ -813,14 +917,14 @@ class NetWatch:
                   file=sys.stderr)
             return 1
 
-        num_rules = self.rules_engine.load()
-        self._log(f"Loaded {num_rules} intrusion detection rules.", force=True)
-
-        # Existing bans do not need the network, so they are enforced first
+        # Existing bans need neither rules nor network, so they are enforced first
         if not self.dry_run:
             self._release_whitelisted()
             if not self.nft.rebuild(self.db.get_active_bans()):
                 return 1
+
+        num_rules = self.rules_engine.load()
+        self._log(f"Loaded {num_rules} intrusion detection rules.", force=True)
 
         def handle_shutdown(signum, frame):
             self._shutdown_event.set()
@@ -843,19 +947,15 @@ class NetWatch:
             capture_config = self._wait_for_network()
             if capture_config is None:
                 return 0
-            self.protected_ips = get_protected_ips()  # Own addresses may only be known now
-
-            # Start Scapy capture thread
-            sniffer = PacketSniffer(capture_config, self.packet_queue, self._shutdown_event)
-            sniffer.start()
-            self.workers.append(sniffer)
             self.last_loop = time.monotonic()
-            self.capturing = True
+            self._start_capture(capture_config)
             self._log("libpcap-watch engine active and processing packet queue...", force=True)
             return self._process_packets()
         finally:
             self._log("Shutting down workers...", force=True)
             self._shutdown_event.set()
+            if self.sniffer:
+                self.sniffer.stop_event.set()
             for worker in self.workers:
                 worker.join(timeout=5)
             self.db.close()
@@ -864,7 +964,7 @@ class NetWatch:
 
     def _process_packets(self) -> int:
         """Evaluate captured packets until shutdown (returns 0) or until a worker thread dies (returns 1)."""
-        last_cleanup = time.time()
+        last_cleanup = last_address_check = time.time()
         max_window = self.rules_engine.max_window()
 
         while not self._shutdown_event.is_set():
@@ -878,7 +978,7 @@ class NetWatch:
 
             try:
                 # Pull packet event from queue: NOW EXPECTING 4 VALUES!
-                src_ip, dport, scan_type, ts = self.packet_queue.get(timeout=1.0)
+                src_ip, dport, scan_type, ts = self.packet_queue.get(timeout=self.poll_interval)
 
                 matched = self.rules_engine.evaluate(dport, scan_type)
                 if matched:
@@ -893,6 +993,10 @@ class NetWatch:
             if time.time() - last_cleanup > self.memory_prune_interval:
                 self.hit_tracker.prune_expired(max_window)
                 last_cleanup = time.time()
+
+            if time.time() - last_address_check > self.unban_check_interval:
+                self._follow_address_changes()
+                last_address_check = time.time()
         return 0
 
 
@@ -900,7 +1004,8 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="libpcap-watch - Network-level IPS")
     parser.add_argument("--dry-run", action="store_true", help="Simulate actions without touching nftables or SQLite")
     parser.add_argument("--silent", action="store_true", help="Suppress output except for alerts and errors")
-    parser.add_argument("--config", default="libpcap-config.json", help="Path to JSON configuration file")
+    parser.add_argument("--config", help="Path to JSON configuration file (default: libpcap-config.json)")
+    parser.add_argument("--check-config", action="store_true", help="Check the configuration and rules, then exit")
     parser.add_argument("--interface", action="append", help="Interface to monitor (can be repeated)")
     parser.add_argument("--dest-ip", action="append", help="Destination IP to monitor (can be repeated)")
     parser.add_argument("--all-destinations", action="store_true", help="Do not restrict destination IP")
@@ -909,5 +1014,12 @@ if __name__ == "__main__":
     # systemd connects stdout to a pipe, where Python would otherwise hold log lines back until 8 KB are collected
     sys.stdout.reconfigure(line_buffering=True)
 
-    watcher = NetWatch(args)
-    sys.exit(watcher.run())
+    try:
+        if args.check_config:
+            engine = NetworkRuleEngine(load_config(args.config)["rules_file"])
+            print(f"Configuration is valid, {engine.load()} rules found.")
+            sys.exit(0)
+        sys.exit(NetWatch(args).run())
+    except ConfigError as e:
+        print(f"[{timestamp()}] CRITICAL: {e}", file=sys.stderr)
+        sys.exit(1)
