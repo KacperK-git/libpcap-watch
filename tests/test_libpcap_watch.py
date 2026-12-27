@@ -845,7 +845,7 @@ class DaemonTest(unittest.TestCase):
         ip("link", "del", "test3")
         self.assertTrue(wait_for(lambda: daemon.poll() is not None, 20), "still running without capture:\n" + daemon.log())
         self.assertEqual(daemon.returncode, 1, daemon.log())
-        self.assertIn("thread stopped working: Capture", daemon.log())
+        self.assertIn("CRITICAL: Exiting,", daemon.log())
         self.assertIn("10.9.3.3", kernel())  # Bans stay in force until the restart
 
     def test_addresses_added_later_are_monitored(self):
@@ -859,6 +859,14 @@ class DaemonTest(unittest.TestCase):
         time.sleep(2.5)
         self.assertEqual(daemon.log().count("have changed"), 1)
         self.assertEqual(ping(self.socket), "pong!")
+
+    def test_interface_that_is_created_again(self):
+        """The old capture does not see packets of the new interface, even though the name and address are the same."""
+        daemon, _ = self.start_with_network()
+        ip("link", "del", "test3")
+        add_host(self, "test3", "10.9.3")
+        self.assertTrue(wait_for(lambda: daemon.poll() is not None, 20), "still running without capture:\n" + daemon.log())
+        self.assertEqual(daemon.returncode, 1, daemon.log())
 
     @unittest.skipUnless(os.path.exists("/proc/net/if_inet6"), "needs IPv6")
     def test_ipv6_attacker_is_banned(self):

@@ -687,6 +687,12 @@ class PacketSniffer(threading.Thread):
         self.stop_event = stop_event
         self.bpf_filter = build_bpf_filter(config)
         self.dropped = 0
+        # The capture is tied to these exact interfaces. One that is created again under the same name gets a new index.
+        self.interface_ids = {index for index, name in socket.if_nameindex() if name in config.interfaces}
+
+    def lost_interfaces(self) -> bool:
+        """Check if every captured interface is gone. Scapy before 2.5 keeps waiting in that case instead of ending."""
+        return bool(self.interface_ids) and not self.interface_ids & {index for index, _ in socket.if_nameindex()}
 
     def _packet_callback(self, packet):
         if self.stop_event.is_set():
@@ -818,7 +824,7 @@ class NetWatch:
         try:
             capture_config = self._resolve_capture_config(self.sniffer.config.interfaces)
         except RuntimeError:
-            return  # The interface has no address right now. If it is gone, the capture thread ends by itself.
+            return  # The interface has no address right now
         if capture_config != self.sniffer.config:
             self._log("Addresses of this host have changed, restarting the capture.", force=True)
             self._start_capture(capture_config)
@@ -995,6 +1001,9 @@ class NetWatch:
                 last_cleanup = time.time()
 
             if time.time() - last_address_check > self.unban_check_interval:
+                if self.sniffer.lost_interfaces():
+                    print(f"[{timestamp()}] CRITICAL: Exiting, the monitored interface has disappeared.", file=sys.stderr)
+                    return 1
                 self._follow_address_changes()
                 last_address_check = time.time()
         return 0
