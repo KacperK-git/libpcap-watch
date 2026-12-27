@@ -452,7 +452,7 @@ class NetworkRuleEngine:
                     "threshold": 10,
                     "window": 10,
                     "ban_duration": 3600,
-                    "description": "Horizontal Port Scan Detected (>10 ports in 10s)",
+                    "description": "Port Scan Detected (10+ distinct ports in 10s)",
                 },
                 {
                     "type": "honeypot_port",

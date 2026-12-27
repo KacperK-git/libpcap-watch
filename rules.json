@@ -11,14 +11,14 @@
     "threshold": 5,
     "window": 15,
     "ban_duration": 7776000,
-    "description": "Aggressive Horizontal Port Scan (>5 distinct ports hit within 15s)"
+    "description": "Fast Port Scan (5+ distinct ports hit within 15s)"
   },
   {
     "type": "port_scan",
     "threshold": 15,
     "window": 300,
     "ban_duration": 7776000,
-    "description": "Slow Horizontal Port Scan (>15 distinct ports hit within 5m)"
+    "description": "Slow Port Scan (15+ distinct ports hit within 5m)"
   },
   {
     "type": "port_rate",
@@ -26,7 +26,7 @@
     "threshold": 10,
     "window": 60,
     "ban_duration": 7776000,
-    "description": "SSH Brute Force Attempt (>10 connection attempts in 60s)"
+    "description": "High SSH Connection Rate (10+ attempts in 60s)"
   },
   {
     "type": "port_rate",
@@ -34,7 +34,7 @@
     "threshold": 200,
     "window": 10,
     "ban_duration": 3600,
-    "description": "Web SYN Flood or Aggressive Crawler/Scanner (>200 connections in 10s)"
+    "description": "Web SYN Flood or Aggressive Crawler/Scanner (200+ connections in 10s)"
   },
   {
     "type": "honeypot_port",
@@ -46,7 +46,7 @@
   },
   {
     "type": "honeypot_port",
-    "ports": [23, 2323, 445, 139, 3389, 5900, 21],
+    "ports": [23, 445, 139, 3389, 5900, 21],
     "threshold": 1,
     "window": 60,
     "ban_duration": 7776000,
@@ -90,7 +90,7 @@
     "threshold": 15,
     "window": 60,
     "ban_duration": 86400,
-    "description": "Mail Server Brute Force / Open Relay Probe (>15 attempts in 60s)"
+    "description": "High Mail Server Connection Rate (15+ attempts in 60s)"
   },
   {
     "type": "port_rate",
@@ -98,7 +98,7 @@
     "threshold": 20,
     "window": 30,
     "ban_duration": 86400,
-    "description": "VPN / Edge Gateway Aggressive Scanning (>20 attempts in 30s)"
+    "description": "VPN / Edge Gateway Aggressive Scanning (20+ attempts in 30s)"
   },
   {
     "type": "honeypot_port",
