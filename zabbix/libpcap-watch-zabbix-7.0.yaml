@@ -1,0 +1,329 @@
+zabbix_export:
+  version: '7.0'
+  template_groups:
+  - uuid: 7332ec41c80a49f48629df860b0dd4f0
+    name: Templates/libpcap-watch
+  templates:
+  - uuid: c171b67f281245f38788f208abd71f33
+    template: libpcap-watch by Zabbix agent 2
+    name: libpcap-watch by Zabbix agent 2
+    description: |
+      Monitors libpcap-watch (https://github.com/KacperK-git/libpcap-watch).
+
+      Setup on the monitored host, which needs Zabbix agent 2:
+      1. Create /etc/zabbix/zabbix_agent2.d/libpcap-watch.conf with this line:
+         UserParameter=libpcap.metrics,/usr/local/libpcap-watch/libpcap-manage.py json
+      2. sudo systemctl restart zabbix-agent2
+      3. Test: sudo -u zabbix zabbix_agent2 -t libpcap.metrics
+    groups:
+    - name: Templates/libpcap-watch
+    items:
+    - uuid: 07f9f272a05041fe8d0180da0be9d809
+      name: 'libpcap-watch: Raw JSON'
+      type: ZABBIX_PASSIVE
+      key: libpcap.metrics
+      delay: 1m
+      history: 31d
+      trends: '0'
+      value_type: TEXT
+      description: Output of 'libpcap-manage.py json'. Needs the UserParameter from the template description.
+      tags:
+      - tag: component
+        value: libpcap-watch
+      - tag: category
+        value: raw
+    - uuid: 5ee89bcdcd6e4c36ad26cd9e444da752
+      name: 'libpcap-watch: Service state'
+      type: ZABBIX_PASSIVE
+      key: systemd.unit.info["libpcap-watch.service",ActiveState]
+      delay: 1m
+      history: 90d
+      trends: '0'
+      value_type: CHAR
+      description: State of libpcap-watch.service in systemd, normally 'active'. Built into Zabbix agent 2.
+      tags:
+      - tag: component
+        value: libpcap-watch
+      - tag: category
+        value: health
+      triggers:
+      - uuid: 9e0ccfbc847e4e1fa0fb28f66932bd9e
+        expression: count(/libpcap-watch by Zabbix agent 2/systemd.unit.info["libpcap-watch.service",ActiveState],#3,"ne","active")=3
+        name: 'libpcap-watch: Service is not running'
+        priority: HIGH
+        description: systemd has not reported libpcap-watch.service as active for the last 3 checks. Existing bans stay in the firewall, but attackers are no longer
+          detected and expired bans are not lifted.
+        tags:
+        - tag: scope
+          value: availability
+        - tag: component
+          value: libpcap-watch
+    - uuid: f142c3d420d747ec8b502c1a3d995343
+      name: libpcap-watch.active_bans
+      type: DEPENDENT
+      key: libpcap.metrics.active_bans
+      delay: '0'
+      history: 90d
+      trends: 730d
+      description: Bans in force right now, IPv4 and IPv6.
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.active_bans
+        error_handler: DISCARD_VALUE
+      master_item:
+        key: libpcap.metrics
+      tags:
+      - tag: component
+        value: libpcap-watch
+      - tag: category
+        value: bans
+      triggers:
+      - uuid: 802b598e7d3144b5a5feb170172b945c
+        expression: nodata(/libpcap-watch by Zabbix agent 2/libpcap.metrics.active_bans,{$LIBPCAP.NODATA})=1
+        name: 'libpcap-watch: Metrics unavailable'
+        priority: WARNING
+        description: The metrics command returned nothing usable. Run it on the host as the zabbix user to see the error.
+        dependencies:
+        - name: 'libpcap-watch: Service is not running'
+          expression: count(/libpcap-watch by Zabbix agent 2/systemd.unit.info["libpcap-watch.service",ActiveState],#3,"ne","active")=3
+        tags:
+        - tag: scope
+          value: availability
+        - tag: component
+          value: libpcap-watch
+      - uuid: 377476d26c9e418d80624a7d39616caa
+        expression: last(/libpcap-watch by Zabbix agent 2/libpcap.metrics.active_bans,#1:now-1h)>={$LIBPCAP.BANS.DROP.MIN} and last(/libpcap-watch by Zabbix agent
+          2/libpcap.metrics.active_bans)<last(/libpcap-watch by Zabbix agent 2/libpcap.metrics.active_bans,#1:now-1h)*(1-{$LIBPCAP.BANS.DROP.PCT}/100)
+        name: 'libpcap-watch: Active bans dropped sharply'
+        opdata: 'Now: {ITEM.LASTVALUE1}'
+        priority: AVERAGE
+        description: Far fewer bans than an hour ago. The database may have been deleted, replaced or damaged. If you lifted the bans yourself, ignore this.
+        tags:
+        - tag: scope
+          value: security
+        - tag: component
+          value: libpcap-watch
+    - uuid: 36e0c2f497a1493ba09ef6c9078f7fab
+      name: libpcap-watch.ipv4_bans
+      type: DEPENDENT
+      key: libpcap.metrics.ipv4_bans
+      delay: '0'
+      history: 90d
+      trends: 730d
+      description: IPv4 addresses banned right now.
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.ipv4_bans
+        error_handler: DISCARD_VALUE
+      master_item:
+        key: libpcap.metrics
+      tags:
+      - tag: component
+        value: libpcap-watch
+      - tag: category
+        value: bans
+    - uuid: 06bb53cc55d64a48aa86c6ce3cec16ca
+      name: libpcap-watch.ipv6_bans
+      type: DEPENDENT
+      key: libpcap.metrics.ipv6_bans
+      delay: '0'
+      history: 90d
+      trends: 730d
+      description: IPv6 addresses banned right now.
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.ipv6_bans
+        error_handler: DISCARD_VALUE
+      master_item:
+        key: libpcap.metrics
+      tags:
+      - tag: component
+        value: libpcap-watch
+      - tag: category
+        value: bans
+    - uuid: c2c42dcabfab43caa8dda97c702700c7
+      name: libpcap-watch.persistent_bans
+      type: DEPENDENT
+      key: libpcap.metrics.persistent_bans
+      delay: '0'
+      history: 90d
+      trends: 730d
+      description: Bans without an end date.
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.persistent_bans
+        error_handler: DISCARD_VALUE
+      master_item:
+        key: libpcap.metrics
+      tags:
+      - tag: component
+        value: libpcap-watch
+      - tag: category
+        value: bans
+    - uuid: 27ad2ae113d94a52a7f348faa502de67
+      name: libpcap-watch.total_historical_bans
+      type: DEPENDENT
+      key: libpcap.metrics.total_historical_bans
+      delay: '0'
+      history: 90d
+      trends: 730d
+      description: All bans ever recorded in the history database.
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.total_historical_bans
+        error_handler: DISCARD_VALUE
+      master_item:
+        key: libpcap.metrics
+      tags:
+      - tag: component
+        value: libpcap-watch
+      - tag: category
+        value: bans
+      triggers:
+      - uuid: 2398ca29e8304464aa6e30fe7b989c84
+        expression: last(/libpcap-watch by Zabbix agent 2/libpcap.metrics.total_historical_bans)=last(/libpcap-watch by Zabbix agent 2/libpcap.metrics.total_historical_bans,#1:now-{$LIBPCAP.QUIET.TIME})
+        name: 'libpcap-watch: No new bans for a long time'
+        opdata: 'Total: {ITEM.LASTVALUE1}'
+        priority: WARNING
+        description: A public server is scanned all the time, so a long silence usually means that packets are no longer captured, for example because the wrong interface
+          is monitored. Raise {$LIBPCAP.QUIET.TIME} on quiet hosts.
+        dependencies:
+        - name: 'libpcap-watch: Service is not running'
+          expression: count(/libpcap-watch by Zabbix agent 2/systemd.unit.info["libpcap-watch.service",ActiveState],#3,"ne","active")=3
+        - name: 'libpcap-watch: Metrics unavailable'
+          expression: nodata(/libpcap-watch by Zabbix agent 2/libpcap.metrics.active_bans,{$LIBPCAP.NODATA})=1
+        tags:
+        - tag: scope
+          value: availability
+        - tag: component
+          value: libpcap-watch
+      - uuid: afe7d4a1baa14d7ebf9eaf4c25149a9d
+        expression: last(/libpcap-watch by Zabbix agent 2/libpcap.metrics.total_historical_bans)-last(/libpcap-watch by Zabbix agent 2/libpcap.metrics.total_historical_bans,#1:now-1h)>{$LIBPCAP.BANS.HOUR.MAX}
+        name: 'libpcap-watch: Unusually many new bans within 1 hour'
+        priority: WARNING
+        description: 'Either an attack wave or a rule that is too strict and bans normal visitors. Check: libpcap-manage.py history --hours 1'
+        tags:
+        - tag: scope
+          value: security
+        - tag: component
+          value: libpcap-watch
+    - uuid: 8e05e09021394f409dd23c8709b154fc
+      name: libpcap-watch.ban_rate_24h
+      type: DEPENDENT
+      key: libpcap.metrics.ban_rate_24h
+      delay: '0'
+      history: 90d
+      trends: 730d
+      value_type: FLOAT
+      description: New bans. Average per hour over the last 24 hours.
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.ban_rate_24h
+        error_handler: DISCARD_VALUE
+      master_item:
+        key: libpcap.metrics
+      tags:
+      - tag: component
+        value: libpcap-watch
+      - tag: category
+        value: rates
+    - uuid: 369ae0b618274bd788b8f0d6252c5d78
+      name: libpcap-watch.unban_rate_24h
+      type: DEPENDENT
+      key: libpcap.metrics.unban_rate_24h
+      delay: '0'
+      history: 90d
+      trends: 730d
+      value_type: FLOAT
+      description: Lifted bans. Average per hour over the last 24 hours.
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.unban_rate_24h
+        error_handler: DISCARD_VALUE
+      master_item:
+        key: libpcap.metrics
+      tags:
+      - tag: component
+        value: libpcap-watch
+      - tag: category
+        value: rates
+    - uuid: 94cdffd34600414daca9cc688fba096d
+      name: libpcap-watch.net_growth_rate
+      type: DEPENDENT
+      key: libpcap.metrics.net_growth_rate
+      delay: '0'
+      history: 90d
+      trends: 730d
+      value_type: FLOAT
+      description: New bans minus lifted bans. Average per hour over the last 24 hours. Close to 0 or slightly negative is normal once the first bans have started
+        to expire.
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.net_growth_rate
+        error_handler: DISCARD_VALUE
+      master_item:
+        key: libpcap.metrics
+      tags:
+      - tag: component
+        value: libpcap-watch
+      - tag: category
+        value: rates
+    tags:
+    - tag: class
+      value: software
+    - tag: target
+      value: libpcap-watch
+    macros:
+    - macro: '{$LIBPCAP.BANS.DROP.MIN}'
+      value: '100'
+      description: Ignore a sharp drop when there were fewer active bans than this.
+    - macro: '{$LIBPCAP.BANS.DROP.PCT}'
+      value: '50'
+      description: Alert when active bans fall by more than this percentage within 1 hour.
+    - macro: '{$LIBPCAP.BANS.HOUR.MAX}'
+      value: '300'
+      description: Alert when more new bans than this are added within 1 hour.
+    - macro: '{$LIBPCAP.NODATA}'
+      value: 10m
+      description: Alert when no metrics arrive for this long.
+    - macro: '{$LIBPCAP.QUIET.TIME}'
+      value: 12h
+      description: Alert when no new ban is recorded for this long.
+  graphs:
+  - uuid: 070e7965cceb4e7cbb7238b1e8e63e48
+    name: 'libpcap-watch: Active bans'
+    graph_items:
+    - color: 1976D2
+      item:
+        host: libpcap-watch by Zabbix agent 2
+        key: libpcap.metrics.ipv4_bans
+    - sortorder: '1'
+      color: E65100
+      item:
+        host: libpcap-watch by Zabbix agent 2
+        key: libpcap.metrics.ipv6_bans
+  - uuid: 775dec9c472e44a0b33481fd4345e653
+    name: 'libpcap-watch: Bans per hour (24h average)'
+    graph_items:
+    - color: D81B60
+      item:
+        host: libpcap-watch by Zabbix agent 2
+        key: libpcap.metrics.ban_rate_24h
+    - sortorder: '1'
+      color: 00897B
+      item:
+        host: libpcap-watch by Zabbix agent 2
+        key: libpcap.metrics.unban_rate_24h
+    - sortorder: '2'
+      color: 546E7A
+      item:
+        host: libpcap-watch by Zabbix agent 2
+        key: libpcap.metrics.net_growth_rate

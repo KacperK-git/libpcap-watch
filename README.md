@@ -267,6 +267,18 @@ sudo ./libpcap-manage.py history --hours 6
 {"active_bans": 24804, "ipv4_bans": 24804, "ipv6_bans": 0, "persistent_bans": 0, "ban_rate_24h": 11.38, "unban_rate_24h": 12.25, "net_growth_rate": -0.88, "total_historical_bans": 59956}
 ```
 
+#### Zabbix
+
+[`zabbix/libpcap-watch-zabbix-7.0.yaml`](zabbix/libpcap-watch-zabbix-7.0.yaml) is a template for Zabbix 7.0 and newer with all metrics, two graphs and alerts for a stopped service, missing metrics, no new bans, unusually many new bans and a sharp drop of active bans. The limits can be changed with macros. The host needs Zabbix agent 2.
+
+```bash
+echo 'UserParameter=libpcap.metrics,/usr/local/libpcap-watch/libpcap-manage.py json' | sudo tee /etc/zabbix/zabbix_agent2.d/libpcap-watch.conf
+sudo systemctl restart zabbix-agent2
+sudo -u zabbix zabbix_agent2 -t libpcap.metrics   # Should print the metrics
+```
+
+Then import the template in Zabbix and link it to the host.
+
 ---
 
 ## Updating
