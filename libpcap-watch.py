@@ -1,17 +1,22 @@
 #!/usr/bin/env python3
 """
 libpcap-watch - Network-level intrusion prevention system (IPS).
-Captures inbound TCP SYN packets using Scapy/BPF, evaluates IDS rules,
+Captures inbound TCP SYN packets using a BPF filter compiled by libpcap, evaluates IDS rules,
 and dynamically bans offending IPs using nftables sets.
 """
 
 import os
+import re
 import sys
 import json
 import math
 import time
+import ctypes
+import ctypes.util
+import select
 import socket
 import sqlite3
+import struct
 import signal
 import queue
 import argparse
@@ -19,9 +24,14 @@ import subprocess
 import threading
 from datetime import datetime, timezone
 from dataclasses import dataclass
-from scapy.all import sniff, IP, IPv6, TCP
 from collections import OrderedDict, deque
 import ipaddress
+
+FIN, SYN, PSH, ACK, URG = 0x01, 0x02, 0x08, 0x10, 0x20  # TCP flags
+ETH_P_ALL = 0x0003     # Packets of every protocol
+SO_ATTACH_FILTER = 26  # Missing in Python's socket module
+DLT_RAW = 12           # Tells libpcap that packets start with their IP header
+SNAPLEN = 128          # Bytes to read per packet, enough for the longest IP header and the TCP flags
 
 
 def timestamp() -> str:
@@ -86,6 +96,16 @@ def get_protected_ips() -> set[str]:
     return protected
 
 
+def get_service_ports() -> set[int]:
+    """TCP ports on which a service of this host accepts connections from other hosts."""
+    try:
+        listing = subprocess.run(["ss", "-Htln"], capture_output=True, text=True).stdout
+    except OSError:
+        return set()
+    local = re.findall(r"^LISTEN +\d+ +\d+ +(\S+):(\d+) ", listing, re.MULTILINE)
+    return {int(port) for host, port in local if not host.startswith(("127.", "[::1]", "[::ffff:127."))}
+
+
 def build_bpf_filter(config: CaptureConfig) -> str:
     """
     Construct a kernel-level BPF filter that only lets suspicious TCP flag combinations through.
@@ -110,6 +130,32 @@ def build_bpf_filter(config: CaptureConfig) -> str:
 
     destinations = " or ".join(f"dst host {ip}" for ip in config.destination_ips)
     return f"({attack_filter}) and ({destinations})"
+
+
+class CaptureError(Exception):
+    """Packets cannot be captured on this system."""
+
+
+def compile_filter(expression: str) -> bytes:
+    """Compile a BPF filter with libpcap, for packets that start with their IP header."""
+    library = ctypes.util.find_library("pcap")
+    if not library:
+        raise CaptureError("libpcap is not installed")
+
+    class Program(ctypes.Structure):
+        _fields_ = [("length", ctypes.c_uint), ("instructions", ctypes.c_void_p)]
+
+    pcap, program = ctypes.CDLL(library), Program()
+    pcap.pcap_open_dead.restype, pcap.pcap_geterr.restype = ctypes.c_void_p, ctypes.c_char_p
+    handle = ctypes.c_void_p(pcap.pcap_open_dead(DLT_RAW, SNAPLEN))
+    try:
+        if pcap.pcap_compile(handle, ctypes.byref(program), expression.encode(), 1, ctypes.c_uint(0xFFFFFFFF)) != 0:
+            raise CaptureError(f"libpcap rejects the packet filter: {pcap.pcap_geterr(handle).decode()}")
+        code = ctypes.string_at(program.instructions, program.length * 8)  # An instruction has 8 bytes
+        pcap.pcap_freecode(ctypes.byref(program))
+        return code
+    finally:
+        pcap.pcap_close(handle)
 
 
 class ConfigError(Exception):
@@ -142,6 +188,12 @@ def is_network(value) -> bool:
         return False
 
 
+def is_port(value) -> bool:
+    """A port with its protocol, written as in UFW and Docker: '22/tcp'"""
+    match = re.fullmatch(r"(\d{1,5})/(tcp|udp)", value) if is_text(value) else None
+    return match is not None and 1 <= int(match[1]) <= 65535
+
+
 def find_config_problems(config) -> list[str]:
     """Check the user's settings. A mistake must not silently disable something like the whitelist."""
     if not isinstance(config, dict):
@@ -161,6 +213,7 @@ def find_config_problems(config) -> list[str]:
         "interfaces": (is_text, "an interface name"),
         "destination_ips": (lambda v: is_network(v) and "/" not in v, "an IP address"),
         "whitelist_ips": (is_network, "an IP address or network"),
+        "rescue_ports": (is_port, 'a port like "22/tcp" or "51820/udp"'),
     }
     problems = []
     for key, value in config.items():
@@ -199,6 +252,7 @@ def load_config(config_path: str = None) -> dict:
             "fc00::/7",       # Private IPv6
             "fe80::/10"       # Link-local IPv6
         ],
+        "rescue_ports": [],
         "rules_file": os.path.join(script_dir, "rules.json"),
         "db_path": os.path.join(script_dir, "libpcap-watch.db"),
         "history_db_path": os.path.join(script_dir, "libpcap-watch-history.db"),
@@ -299,6 +353,7 @@ class DecisionLogger:
                 timestamp REAL NOT NULL
             )
         """)
+        conn.execute("CREATE INDEX IF NOT EXISTS decisions_by_time ON decisions (action, timestamp)")  # For the statistics
         conn.commit()
         return conn
 
@@ -344,11 +399,14 @@ class NftablesManager:
     Manages an isolated, negative-priority 'inet' table in nftables.
     Hooks at priority -10 (before UFW at priority 0) to guarantee instant packet drops.
     Replies to connections opened by this host or its containers always pass, so a ban can never cut off
-    a service they depend on (such as DNS). Banned hosts still cannot open connections themselves.
+    a service they depend on (such as DNS). Banned hosts still cannot open connections themselves, except for
+    a few attempts at the rescue ports. That is the way back in for an owner whose address is banned.
     """
 
-    def __init__(self, dry_run: bool = False):
+    def __init__(self, dry_run: bool = False, rescue_ports: list[str] = ()):
         self.dry_run = dry_run
+        self.rescue_ports = rescue_ports
+        self.last_full_check = -math.inf
 
     @staticmethod
     def _nft(script: str) -> str:
@@ -395,6 +453,20 @@ class NftablesManager:
         elements = "".join(f"add element inet pcap_watch {name} {{ {', '.join(ips)} }}\n"
                            for name, ips in members.items() if ips)
 
+        # The original port is compared, because Docker may already have redirected the packet to another one
+        rescue_jumps = "".join(
+            f"meta l4proto {protocol} ct original proto-dst {port} {family} saddr @{name} jump rescue\n"
+            for port, protocol in (entry.split("/") for entry in self.rescue_ports)
+            for family, name in (("ip", "pcap_banned_v4"), ("ip6", "pcap_banned_v6")))
+        rescue_chain = """
+                set pcap_rescue_v4 { type ipv4_addr; flags dynamic,timeout; timeout 1h; size 65535; }
+                set pcap_rescue_v6 { type ipv6_addr; flags dynamic,timeout; timeout 1h; size 65535; }
+                chain rescue {
+                    ct state established accept
+                    update @pcap_rescue_v4 { ip saddr limit rate 6/hour burst 5 packets } accept
+                    update @pcap_rescue_v6 { ip6 saddr limit rate 6/hour burst 5 packets } accept
+                }""" if self.rescue_ports else ""
+
         # Per-IP counters need nftables 0.9.5+ and kernel 5.7+. Older systems get the same sets without them.
         for counter in ("counter;", ""):
             error = self._nft(f"""
@@ -403,16 +475,18 @@ class NftablesManager:
             table inet pcap_watch {{
                 set pcap_banned_v4 {{ type ipv4_addr; flags timeout; {counter} }}
                 set pcap_banned_v6 {{ type ipv6_addr; flags timeout; {counter} }}
-
+                {rescue_chain}
                 chain input_guard {{
                     type filter hook input priority -10; policy accept;
                     ct state established,related ct direction reply accept
+                    {rescue_jumps}
                     ip saddr @pcap_banned_v4 counter drop
                     ip6 saddr @pcap_banned_v6 counter drop
                 }}
                 chain forward_guard {{
                     type filter hook forward priority -10; policy accept;
                     ct state established,related ct direction reply accept
+                    {rescue_jumps}
                     ip saddr @pcap_banned_v4 counter drop
                     ip6 saddr @pcap_banned_v6 counter drop
                 }}
@@ -428,10 +502,17 @@ class NftablesManager:
         return False
 
     def is_intact(self) -> bool:
-        """Check that the drop rules still exist. Tools running 'nft flush ruleset' remove them."""
-        result = subprocess.run(["nft", "list", "chain", "inet", "pcap_watch", "input_guard"],
-                                capture_output=True, text=True)
-        return result.returncode == 0 and "@pcap_banned_v4" in result.stdout
+        """
+        Check that the drop rules still exist. Tools running 'nft flush ruleset' remove the whole table, and the list of
+        chains is enough to notice that. Reading the rules makes nft load all bans first (70 ms for 25000 instead of 2 ms),
+        so that somebody has removed only the rules is checked once an hour.
+        """
+        if time.monotonic() - self.last_full_check > 3600:
+            self.last_full_check = time.monotonic()
+            command, expected = ["nft", "list", "chain", "inet", "pcap_watch", "input_guard"], "@pcap_banned_v4"
+        else:
+            command, expected = ["nft", "list", "chains", "inet"], "chain input_guard"
+        return expected in subprocess.run(command, capture_output=True, text=True).stdout
 
     def ban_ip(self, ip: str, duration: int = 0) -> bool:
         set_name = self._set_name(ip)
@@ -473,8 +554,7 @@ class NftablesManager:
 class InMemoryHitTracker:
     """
     In-memory hit tracking with O(1) updates and bounded memory.
-    Each rule only keeps what it needs for its decision: the last 'threshold' hit times,
-    or for port scans the last hit time of every distinct port.
+    A rule counts different things: distinct ports for port scans, otherwise distinct connection attempts.
     """
 
     MAX_TRACKED_IPS = 50_000
@@ -483,29 +563,19 @@ class InMemoryHitTracker:
         # ip -> [time of last hit, {rule_id: hits}], the longest inactive IP first
         self.hits = OrderedDict()
 
-    def add_hit(self, ip: str, rule_id: int, rule: dict, port: int, ts: float) -> int:
-        """Record a hit. Returns the number of hits (for port scans: distinct ports) within the rule's window."""
+    def add_hit(self, ip: str, rule_id: int, window: float, hit, ts: float) -> int:
+        """Record a hit. Returns the number of distinct hits within the window."""
         entry = self.hits.setdefault(ip, [ts, {}])
         entry[0] = ts
         self.hits.move_to_end(ip)
         if len(self.hits) > self.MAX_TRACKED_IPS:
             self.hits.popitem(last=False)
 
-        rules, cutoff = entry[1], ts - rule["window"]
-        if rule.get("type") == "port_scan":
-            ports = rules.setdefault(rule_id, {})
-            ports.pop(port, None)  # Re-inserting keeps the dict ordered by time
-            ports[port] = ts
-            while ports and next(iter(ports.values())) <= cutoff:
-                del ports[next(iter(ports))]
-            return len(ports)
-
-        if rule_id not in rules:
-            rules[rule_id] = deque(maxlen=int(rule["threshold"]))
-        times = rules[rule_id]
-        times.append(ts)
-        while times and times[0] <= cutoff:
-            times.popleft()
+        times = entry[1].setdefault(rule_id, {})
+        times.pop(hit, None)  # Re-inserting keeps the dict ordered by time
+        times[hit] = ts
+        while times and next(iter(times.values())) <= ts - window:
+            del times[next(iter(times))]
         return len(times)
 
     def forget(self, ip: str):
@@ -615,6 +685,7 @@ class NetworkRuleEngine:
     def __init__(self, rules_file: str):
         self.rules_file = rules_file
         self.rules = []
+        self.service_ports = set()
 
     def load(self):
         if not os.path.isfile(self.rules_file):
@@ -651,6 +722,18 @@ class NetworkRuleEngine:
 
         return len(self.rules)
 
+    def update_service_ports(self):
+        """
+        Learn which ports have a real service behind them. Using several of those is not a port scan: a mail program
+        needs half a dozen, and after a change of address all devices of a household reconnect at once.
+        """
+        ports = get_service_ports()
+        traps = {port for rule in self.rules if rule["type"] == "honeypot_port" for port in rule["ports"]}
+        for port in sorted((ports - self.service_ports) & traps):
+            print(f"[{timestamp()}] WARNING: A service of this host uses trap port {port}, so whoever connects to it is "
+                  f"banned. If it is meant for visitors, remove the port from the rules.", file=sys.stderr)
+        self.service_ports = ports
+
     def evaluate(self, dport: int, scan_type: str) -> list[tuple[int, dict]]:
         """Return (rule_index, rule_dict) for every rule matching this packet's profile."""
         matches = []
@@ -660,7 +743,7 @@ class NetworkRuleEngine:
             if rtype == "stealth_anomaly" and scan_type == "stealth_anomaly":
                 matches.append((idx, rule))
 
-            elif rtype == "port_scan" and scan_type == "syn_scan":
+            elif rtype == "port_scan" and scan_type == "syn_scan" and dport not in self.service_ports:
                 matches.append((idx, rule))
 
             elif rtype == "port_rate" and dport in rule.get("ports", []):
@@ -678,70 +761,84 @@ class NetworkRuleEngine:
 
 
 class PacketSniffer(threading.Thread):
-    """Background thread running Scapy capture. Pushes events to a Queue to prevent blocking."""
+    """Background thread that reads the packets selected by the BPF filter. Pushes events to a Queue to prevent blocking."""
 
-    def __init__(self, config: CaptureConfig, packet_queue: queue.Queue, stop_event: threading.Event):
+    def __init__(self, config: CaptureConfig, packet_queue: queue.Queue, stop_event: threading.Event, ignored: dict[str, float]):
         super().__init__(name="Capture", daemon=True)
         self.config = config
         self.packet_queue = packet_queue
         self.stop_event = stop_event
+        self.ignored = ignored  # IP -> monotonic time until which its packets can be skipped
         self.bpf_filter = build_bpf_filter(config)
         self.dropped = 0
-        # The capture is tied to these exact interfaces. One that is created again under the same name gets a new index.
-        self.interface_ids = {index for index, name in socket.if_nameindex() if name in config.interfaces}
 
-    def lost_interfaces(self) -> bool:
-        """Check if every captured interface is gone. Scapy before 2.5 keeps waiting in that case instead of ending."""
-        return bool(self.interface_ids) and not self.interface_ids & {index for index, _ in socket.if_nameindex()}
+    @staticmethod
+    def _open_socket(interface: str, code: bytes) -> socket.socket:
+        """Open a raw socket for the packets that match the compiled filter. SOCK_DGRAM removes the Ethernet header."""
+        sock = socket.socket(socket.AF_PACKET, socket.SOCK_DGRAM, 0)  # Receives nothing until bind(), so nothing unfiltered
+        instructions = ctypes.create_string_buffer(code)
+        sock.setsockopt(socket.SOL_SOCKET, SO_ATTACH_FILTER,
+                        struct.pack("HP", len(code) // 8, ctypes.addressof(instructions)))
+        sock.bind((interface, ETH_P_ALL))
+        return sock
 
-    def _packet_callback(self, packet):
-        if self.stop_event.is_set():
+    def _handle_packet(self, packet: bytes):
+        if packet[0] >> 4 == 6:
+            family, sender, tcp = socket.AF_INET6, packet[8:24], 40
+        else:
+            family, sender, tcp = socket.AF_INET, packet[12:16], max(20, (packet[0] & 0x0F) * 4)
+        if len(packet) < tcp + 14:
+            return  # Ends before the TCP flags
+        src_ip = socket.inet_ntop(family, sender)
+        if self.ignored.get(src_ip, 0) > time.monotonic():
             return
+        sport, dport, sequence = struct.unpack_from("!HHI", packet, tcp)
 
-        src_ip = None
-        if IP in packet:
-            src_ip = packet[IP].src
-        elif IPv6 in packet:
-            src_ip = packet[IPv6].src
+        # Keep only the six classic flags. ECE, CWR and AE are set on the SYN of legitimate clients
+        # that negotiate ECN (RFC 3168) or Accurate ECN (RFC 9768)
+        flags = packet[tcp + 13] & 0x3F
+        if flags == SYN:
+            scan_type = "syn_scan"
+        elif flags in (0, FIN, FIN | PSH | URG) or flags & (SYN | ACK) == SYN or flags & (SYN | FIN) == SYN | FIN:
+            scan_type = "stealth_anomaly"
+        else:
+            return  # Belongs to a normal connection. The filter removes these, but a mistake there must not ban visitors
 
-        if src_ip and TCP in packet:
-            tcp_layer = packet[TCP]
-            dport = tcp_layer.dport
-
-            # PERFORMANCE HACK: Because the BPF filter ONLY lets through clean SYNs
-            # or illegal stealth scan flag combinations, we can classify instantly:
-            # In Scapy, integer flag value 0x02 (2) represents a pure SYN packet.
-            # Anything else that passed the kernel is by definition a stealth anomaly!
-
-            # Keep only the six classic flags. ECE, CWR and AE are set on the SYN of legitimate clients
-            # that negotiate ECN (RFC 3168) or Accurate ECN (RFC 9768)
-            clean_flags = int(tcp_layer.flags) & 0x3F
-            scan_type = "syn_scan" if clean_flags == 0x02 else "stealth_anomaly"
-
-            # Push non-blocking tuple: (source_ip, destination_port, scan_type, timestamp)
-            try:
-                self.packet_queue.put_nowait((src_ip, dport, scan_type, time.time()))
-            except queue.Full:
-                self.dropped += 1
-                if self.dropped % 10000 == 1:
-                    print(f"[{timestamp()}] WARNING: Packet queue is full, {self.dropped} packets skipped so far.",
-                          file=sys.stderr)
+        # Push non-blocking tuple. A client that gets no answer repeats its SYN with the same source port and sequence number
+        try:
+            self.packet_queue.put_nowait((src_ip, dport, scan_type, (sport, dport, sequence), time.time()))
+        except queue.Full:
+            self.dropped += 1
+            if self.dropped % 10000 == 1:
+                print(f"[{timestamp()}] WARNING: Packet queue is full, {self.dropped} packets skipped so far.",
+                      file=sys.stderr)
 
     def run(self):
-        print(f"[{timestamp()}] Starting Scapy capture on interfaces: {self.config.interfaces}")
+        print(f"[{timestamp()}] Starting capture on interfaces: {self.config.interfaces}")
         print(f"[{timestamp()}] BPF Filter: {self.bpf_filter}")
+        try:
+            code = compile_filter(self.bpf_filter)
+            sockets = {self._open_socket(interface, code): interface for interface in self.config.interfaces}
+        except (OSError, CaptureError) as e:
+            print(f"[{timestamp()}] CRITICAL: Cannot capture packets: {e}", file=sys.stderr)
+            return
 
-        # stop_filter evaluates on every packet; when True, sniff() exits cleanly
-        sniff(
-            iface=self.config.interfaces,
-            filter=self.bpf_filter,
-            prn=self._packet_callback,
-            store=False,
-            stop_filter=lambda _: self.stop_event.is_set()
-        )
+        while sockets and not self.stop_event.is_set():
+            for sock in select.select(list(sockets), [], [], 1)[0]:
+                try:
+                    packet = sock.recv(SNAPLEN)
+                except OSError as e:  # The interface was shut down or removed
+                    print(f"[{timestamp()}] WARNING: Capture on {sockets.pop(sock)} has ended: {e}", file=sys.stderr)
+                    sock.close()
+                else:
+                    self._handle_packet(packet)
+        for sock in sockets:
+            sock.close()
 
 
 class NetWatch:
+    MAX_BANS_PER_MINUTE = 100  # Far above any real wave of attackers, so more must be forged addresses
+
     def __init__(self, args: argparse.Namespace):
         self.dry_run = args.dry_run
         self.silent = args.silent
@@ -761,12 +858,15 @@ class NetWatch:
         self.protected_ips = get_protected_ips()
 
         # Initialize engines
-        self.nft = NftablesManager(dry_run=self.dry_run)
+        self.nft = NftablesManager(dry_run=self.dry_run, rescue_ports=config["rescue_ports"])
         self.ban_lock = threading.Lock()  # Keeps database and firewall changes of both threads in step
         self.repair_needed = False
         self.db_path = config["db_path"]
         self.db = Database(self.db_path, dry_run=self.dry_run)
         self.hit_tracker = InMemoryHitTracker()
+        self.recent_bans = deque(maxlen=self.MAX_BANS_PER_MINUTE)
+        self.last_pause_message = -math.inf
+        self.ignored = {}
 
         self.rules_engine = NetworkRuleEngine(config["rules_file"])
 
@@ -810,12 +910,12 @@ class NetWatch:
         return None
 
     def _start_capture(self, capture_config: CaptureConfig):
-        """Start the Scapy capture thread. A running one is replaced, it ends with its next packet."""
+        """Start the capture thread. A running one is replaced, it ends within a second."""
         if self.sniffer:
             self.sniffer.stop_event.set()
             self.workers.remove(self.sniffer)
         self.protected_ips = get_protected_ips()  # Own addresses may only be known now
-        self.sniffer = PacketSniffer(capture_config, self.packet_queue, threading.Event())
+        self.sniffer = PacketSniffer(capture_config, self.packet_queue, threading.Event(), self.ignored)
         self.sniffer.start()
         self.workers.append(self.sniffer)
 
@@ -860,27 +960,50 @@ class NetWatch:
             pass
         return False
 
-    def _handle_matches(self, ip: str, dport: int, matched: list[tuple[int, dict]], event_time: float):
-        # Packets of banned IPs still reach the sniffer, because it sees them before nftables does
+    def _bans_are_paused(self) -> bool:
+        """Limit the bans per minute. Otherwise a flood of forged addresses would fill the firewall with strangers."""
+        now = time.monotonic()
+        if len(self.recent_bans) < self.MAX_BANS_PER_MINUTE or now - self.recent_bans[0] >= 60:
+            return False
+        if now - self.last_pause_message >= 60:
+            self.last_pause_message = now
+            print(f"[{timestamp()}] WARNING: {self.MAX_BANS_PER_MINUTE} bans within a minute, probably because of forged "
+                  f"addresses. New bans are paused until the minute is over.", file=sys.stderr)
+        return True
+
+    def _handle_matches(self, ip: str, dport: int, connection: tuple, matched: list[tuple[int, dict]], event_time: float):
+        # Packets of banned IPs still reach the sniffer, because it sees them before nftables does.
+        # Skipping them there for a few seconds keeps a flood from such an address cheap.
         if self._is_whitelisted(ip) or self.db.get_ban(ip):
+            if len(self.ignored) >= 10_000:
+                self.ignored.clear()
+            self.ignored[ip] = time.monotonic() + 5
             return
 
         for rule_idx, rule in matched:
-            count = self.hit_tracker.add_hit(ip, rule_idx, rule, dport, event_time)
+            hit = dport if rule["type"] == "port_scan" else connection
+            count = self.hit_tracker.add_hit(ip, rule_idx, rule["window"], hit, event_time)
             if count < rule["threshold"]:
                 continue
+
+            self.hit_tracker.forget(ip)  # After an unban, counting starts from zero again
+            if self._bans_are_paused():
+                return
 
             ban_duration = rule["ban_duration"]
             unban_time = event_time + ban_duration if ban_duration > 0 else float("inf")
 
             self._log(f"ALERT: IP {ip} triggered rule '{rule['description']}' (Hits: {count}/{rule['threshold']})",
                       force=True)
+            self.recent_bans.append(time.monotonic())
             with self.ban_lock:
-                self.db.add_ban(ip, unban_time, rule["description"])
+                try:
+                    self.db.add_ban(ip, unban_time, rule["description"])
+                except sqlite3.Error as e:  # For example a full disk. The kernel can still block the IP, with its own timer
+                    print(f"[{timestamp()}] ERROR: Could not store the ban of {ip}: {e}", file=sys.stderr)
                 if not self.nft.ban_ip(ip, ban_duration):
                     self.repair_needed = True  # The unban thread rebuilds the firewall from the database
             self.decision_log.log_ban(ip, rule["description"], ban_duration, event_time)
-            self.hit_tracker.forget(ip)  # After an unban, counting starts from zero again
             return
 
     def _release_whitelisted(self):
@@ -970,7 +1093,7 @@ class NetWatch:
 
     def _process_packets(self) -> int:
         """Evaluate captured packets until shutdown (returns 0) or until a worker thread dies (returns 1)."""
-        last_cleanup = last_address_check = time.time()
+        last_cleanup, last_check = time.time(), -math.inf
         max_window = self.rules_engine.max_window()
 
         while not self._shutdown_event.is_set():
@@ -983,12 +1106,15 @@ class NetWatch:
                 return 1
 
             try:
-                # Pull packet event from queue: NOW EXPECTING 4 VALUES!
-                src_ip, dport, scan_type, ts = self.packet_queue.get(timeout=self.poll_interval)
+                if time.monotonic() - last_check > self.unban_check_interval:
+                    last_check = time.monotonic()
+                    self._follow_address_changes()
+                    self.rules_engine.update_service_ports()
 
+                src_ip, dport, scan_type, connection, ts = self.packet_queue.get(timeout=self.poll_interval)
                 matched = self.rules_engine.evaluate(dport, scan_type)
                 if matched:
-                    self._handle_matches(src_ip, dport, matched, ts)
+                    self._handle_matches(src_ip, dport, connection, matched, ts)
 
             except queue.Empty:
                 pass
@@ -999,13 +1125,6 @@ class NetWatch:
             if time.time() - last_cleanup > self.memory_prune_interval:
                 self.hit_tracker.prune_expired(max_window)
                 last_cleanup = time.time()
-
-            if time.time() - last_address_check > self.unban_check_interval:
-                if self.sniffer.lost_interfaces():
-                    print(f"[{timestamp()}] CRITICAL: Exiting, the monitored interface has disappeared.", file=sys.stderr)
-                    return 1
-                self._follow_address_changes()
-                last_address_check = time.time()
         return 0
 
 
@@ -1026,9 +1145,12 @@ if __name__ == "__main__":
     try:
         if args.check_config:
             engine = NetworkRuleEngine(load_config(args.config)["rules_file"])
-            print(f"Configuration is valid, {engine.load()} rules found.")
+            rule_count = engine.load()
+            engine.update_service_ports()
+            compile_filter(build_bpf_filter(CaptureConfig([], [])))
+            print(f"Configuration is valid, {rule_count} rules found.")
             sys.exit(0)
         sys.exit(NetWatch(args).run())
-    except ConfigError as e:
+    except (ConfigError, CaptureError) as e:
         print(f"[{timestamp()}] CRITICAL: {e}", file=sys.stderr)
         sys.exit(1)

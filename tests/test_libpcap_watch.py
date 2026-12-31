@@ -5,23 +5,14 @@ Tests for libpcap-watch and its management CLI:
     sudo python3 tests/test_libpcap_watch.py
 
 They use real nftables, but only inside a throwaway network namespace that the script creates for itself,
-so the live firewall, service and databases are never touched. If Scapy is installed, the whole daemon is
-also tested with real packets on a virtual network cable.
+so the live firewall, service and databases are never touched. The whole daemon is also tested with real packets
+on a virtual network cable. Single groups can be started by name, also side by side: ... DaemonTest
 """
-import argparse, atexit, contextlib, ctypes, ctypes.util, fcntl, importlib.util, io, json, logging, math, os, queue, random, shutil, signal, socket
-import sqlite3, struct, subprocess, sys, tempfile, threading, time, types, unittest
+import argparse, contextlib, ctypes, ctypes.util, fcntl, importlib.util, io, itertools, json, math, os, queue, random, shutil, signal, socket
+import sqlite3, struct, subprocess, sys, tempfile, threading, time, unittest
 from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-logging.getLogger("scapy.runtime").setLevel(logging.ERROR)  # Scapy warns about the namespace's unused loopback
-try:
-    import scapy.all  # noqa: F401
-    HAVE_SCAPY = True
-except ImportError:  # Placeholders are enough for everything except the daemon tests
-    HAVE_SCAPY = False
-    stub = types.ModuleType("scapy.all")
-    stub.IP, stub.IPv6, stub.TCP, stub.sniff = (type(n, (), {}) for n in ("IP", "IPv6", "TCP", "sniff"))
-    sys.modules.update({"scapy": types.ModuleType("scapy"), "scapy.all": stub})
 
 
 def load(name):
@@ -37,12 +28,6 @@ def load(name):
 
 
 W = load("libpcap-watch.py")
-SCAPY_PATH = os.pathsep.join(sys.path) if HAVE_SCAPY else tempfile.mkdtemp()
-if not HAVE_SCAPY:  # Placeholder for programs started by the tests
-    os.mkdir(SCAPY_PATH + "/scapy")
-    with open(SCAPY_PATH + "/scapy/all.py", "w") as f:
-        f.write("IP = IPv6 = TCP = sniff = None\n")
-    atexit.register(shutil.rmtree, SCAPY_PATH)
 MANAGE = os.path.join(os.path.dirname(W.__file__), "libpcap-manage.py")
 YEAR = 365 * 86400
 LEGACY_TABLE = """
@@ -54,6 +39,14 @@ add chain inet pcap_watch forward_guard { type filter hook forward priority -10;
 add rule inet pcap_watch input_guard ip saddr @pcap_banned_v4 counter drop
 add rule inet pcap_watch forward_guard ip saddr @pcap_banned_v4 counter drop
 """
+
+
+def tcp_packet(source, target, flags, port=23, sport=40000, sequence=1):
+    """A packet as the capture receives it: IP header and TCP header"""
+    tcp = struct.pack("!HHIIHHHH", sport, port, sequence, 0, (5 << 12) | flags, 64240, 0, 0)
+    if ":" in target:
+        return struct.pack("!IHBB", 6 << 28, len(tcp), 6, 64) + socket.inet_pton(socket.AF_INET6, source) + socket.inet_pton(socket.AF_INET6, target) + tcp
+    return struct.pack("!BBHHHBBH", 0x45, 0, 20 + len(tcp), 1, 0, 64, 6, 0) + socket.inet_aton(source) + socket.inet_aton(target) + tcp
 
 
 def nft(script):
@@ -121,7 +114,8 @@ class FirewallTest(unittest.TestCase):
                  {"type": "port_rate", "ports": [22], "threshold": 10, "window": 60, "ban_duration": 3600, "description": "ssh"},
                  {"type": "port_scan", "threshold": 5, "window": 15, "ban_duration": 3600, "description": "scan"},
                  {"type": "stealth_anomaly", "threshold": 1, "window": 60, "ban_duration": 3600, "description": "stealth"}]
-        config = {"interfaces": ["lo"], "destination_ips": ["203.0.113.5"], "unban_check_interval": 0.1}
+        config = {"interfaces": ["lo"], "destination_ips": ["203.0.113.5"], "unban_check_interval": 0.1,
+                  "rescue_ports": ["22/tcp", "2222/tcp", "51820/udp"]}
         for key, name in (("db_path", "a.db"), ("history_db_path", "h.db"), ("rules_file", "r.json")):
             config[key] = os.path.join(self.tmp.name, name)
         write_json(config["rules_file"], rules)
@@ -129,6 +123,7 @@ class FirewallTest(unittest.TestCase):
         self.watch = W.NetWatch(argparse.Namespace(dry_run=False, silent=False, config=self.tmp.name + "/c.json",
                                                    interface=None, dest_ip=None, all_destinations=False))
         self.watch.rules_engine.load()
+        self.connections = itertools.count()
         self.addCleanup(self.watch.decision_log.shutdown)
         self.db = self.watch.db
         self.addCleanup(self.db.close)
@@ -138,8 +133,10 @@ class FirewallTest(unittest.TestCase):
         with contextlib.closing(sqlite3.connect(self.tmp.name + "/h.db")) as history:
             return history.execute(query).fetchall()
 
-    def hit(self, ip, port=23, scan_type="syn_scan"):
-        self.watch._handle_matches(ip, port, self.watch.rules_engine.evaluate(port, scan_type), time.time())
+    def hit(self, ip, port=23, scan_type="syn_scan", connection=None):
+        """One packet. It belongs to a new connection attempt, unless another one is given."""
+        self.watch._handle_matches(ip, port, connection or (next(self.connections), port, 1),
+                                   self.watch.rules_engine.evaluate(port, scan_type), time.time())
 
     def banned(self, ip):
         in_database, in_kernel = self.db.get_ban(ip) is not None, ip in kernel()
@@ -209,6 +206,10 @@ class FirewallTest(unittest.TestCase):
         subprocess.run(["nft", "flush", "ruleset"], check=True)
         self.watch._maintain_bans(self.db)  # Noticed without any new ban
         self.assertEqual(set(kernel()), {"198.51.100.1", "198.51.100.2"})
+        nft("flush chain inet pcap_watch input_guard")  # The sets still exist, but nothing uses them
+        self.assertTrue(self.watch.nft.is_intact())
+        self.watch.nft.last_full_check -= 3601
+        self.assertFalse(self.watch.nft.is_intact())
 
     def test_healthy_table_is_left_alone(self):
         self.watch.nft.rebuild([])
@@ -347,24 +348,166 @@ class FirewallTest(unittest.TestCase):
             self.hit(ip, 80, "stealth_anomaly")
         self.assertEqual((kernel(), kernel(6), self.db.get_active_bans()), ({}, {}, []))
 
-    def test_ecn_clients_are_not_stealth_scans(self):
+    def sniffer(self, size=0):
+        return W.PacketSniffer(W.CaptureConfig(["lo"], ["203.0.113.5"]), queue.Queue(size), threading.Event(), self.watch.ignored)
+
+    def test_packets_are_read_correctly(self):
+        sniffer = self.sniffer()
+        for source, target in (("198.51.100.1", "203.0.113.5"), ("2001:db8::1", "2001:db8::5")):
+            sniffer._handle_packet(tcp_packet(source, target, 0x002, 443, 51000, 77))
+            self.assertEqual(sniffer.packet_queue.get_nowait()[:4], (source, 443, "syn_scan", (51000, 443, 77)))
+        options = tcp_packet("198.51.100.1", "203.0.113.5", 0x002, 443, 51000, 77)
+        options = b"\x4f" + options[1:20] + b"\x01" * 40 + options[20:]  # The longest possible IP header
+        sniffer._handle_packet(options[:W.SNAPLEN])
+        self.assertEqual(sniffer.packet_queue.get_nowait()[:4], ("198.51.100.1", 443, "syn_scan", (51000, 443, 77)))
+
+    def test_broken_packets(self):
+        sniffer = self.sniffer()
+        ipv4, ipv6 = tcp_packet("198.51.100.1", "203.0.113.5", 0x002), tcp_packet("2001:db8::1", "2001:db8::5", 0x002)
+        for packet in (ipv4, ipv6, *(bytes([start]) + ipv4[1:] for start in range(0x40, 0x45))):  # 0x40: header length 0
+            for length in range(1, len(packet) - 6):  # Ends before the flags. Must not crash the capture
+                sniffer._handle_packet(packet[:length])
+        self.assertTrue(sniffer.packet_queue.empty())
+        # 'nmap -f' hides the flags by splitting the packet after the ports. The network card fills the gap with zeros
+        sniffer._handle_packet(ipv4[:28] + bytes(18))
+        self.assertEqual(sniffer.packet_queue.get_nowait()[:3], ("198.51.100.1", 23, "stealth_anomaly"))
+
+    def test_only_real_anomalies_are_stealth_scans(self):
+        sniffer = self.sniffer()
+
         def classify(flags):
-            packets = queue.Queue()
-            sniffer = W.PacketSniffer(W.CaptureConfig(["lo"], ["203.0.113.5"]), packets, threading.Event())
-            sniffer._packet_callback({W.IP: types.SimpleNamespace(src="198.51.100.1"), W.TCP: types.SimpleNamespace(dport=443, flags=flags)})
-            return packets.get_nowait()[2]
+            sniffer._handle_packet(tcp_packet("198.51.100.1", "203.0.113.5", flags, 443))
+            return None if sniffer.packet_queue.empty() else sniffer.packet_queue.get_nowait()[2]
         for flags in (0x002, 0x0C2, 0x1C2):  # Plain SYN, classic ECN, Accurate ECN
             self.assertEqual(classify(flags), "syn_scan", hex(flags))
         for flags in (0x000, 0x001, 0x029, 0x003, 0x02A):  # NULL, FIN, XMAS, SYN-FIN, SYN+PSH+URG
             self.assertEqual(classify(flags), "stealth_anomaly", hex(flags))
+        for flags in (0x010, 0x012, 0x018, 0x011, 0x004, 0x014, 0x052):  # A normal connection. Counts as nothing, even if the filter fails
+            self.assertIsNone(classify(flags), hex(flags))
+
+    def test_no_capture_without_the_filter(self):
+        sniffer = self.sniffer()
+        with mock.patch.object(ctypes.util, "find_library", return_value=None), mock.patch.object(W.socket, "socket") as opened:
+            sniffer.run()
+        opened.assert_not_called()
+        self.assertIn("CRITICAL: Cannot capture packets: libpcap is not installed", self.log.getvalue())
+        with self.assertRaisesRegex(W.CaptureError, "rejects the packet filter"):
+            W.compile_filter("dst host nonsense(")
 
     def test_full_queue_does_not_block_the_capture(self):
-        sniffer = W.PacketSniffer(W.CaptureConfig(["lo"], ["203.0.113.5"]), queue.Queue(maxsize=1), threading.Event())
-        packet = {W.IP: types.SimpleNamespace(src="198.51.100.1"), W.TCP: types.SimpleNamespace(dport=443, flags=2)}
+        sniffer = self.sniffer(size=1)
         for _ in range(3):
-            sniffer._packet_callback(packet)
+            sniffer._handle_packet(tcp_packet("198.51.100.1", "203.0.113.5", 0x002, 443))
         self.assertEqual(sniffer.dropped, 2)
         self.assertIn("queue is full", self.log.getvalue())
+
+    def test_flood_from_a_banned_ip_is_skipped_early(self):
+        self.watch.nft.rebuild([])
+        self.hit("198.51.100.1"), self.hit("198.51.100.1")
+        sniffer = self.sniffer()
+        for source in ("198.51.100.1", "198.51.100.2"):
+            sniffer._handle_packet(tcp_packet(source, "203.0.113.5", 0x002))
+        self.assertEqual((sniffer.packet_queue.get_nowait()[0], sniffer.packet_queue.empty()), ("198.51.100.2", True))
+        self.watch.ignored["198.51.100.1"] = time.monotonic() - 1  # Only for a few seconds
+        sniffer._handle_packet(tcp_packet("198.51.100.1", "203.0.113.5", 0x002))
+        self.assertEqual(sniffer.packet_queue.get_nowait()[0], "198.51.100.1")
+        self.watch.ignored.update((str(i), 0) for i in range(20000))
+        self.hit("198.51.100.1")
+        self.assertEqual(list(self.watch.ignored), ["198.51.100.1"])  # Does not grow forever
+
+    def test_repeated_syn_is_one_attempt(self):
+        """A connection on a bad line. The kernel of the client sends the same SYN again and again"""
+        self.watch.nft.rebuild([])
+        for attempt in range(9):
+            for _ in range(6):
+                self.hit("198.51.100.1", 22, connection=(50000 + attempt, 22, attempt))
+        self.assertFalse(self.banned("198.51.100.1"))
+        self.hit("198.51.100.1", 22)
+        self.assertTrue(self.banned("198.51.100.1"))
+
+    def test_using_real_services_is_no_port_scan(self):
+        self.watch.nft.rebuild([])
+        self.watch.rules_engine.service_ports = {25, 143, 465, 587, 993, 995}
+        for port in (25, 143, 465, 587, 993, 995, 1, 2, 3, 4):
+            self.hit("198.51.100.1", port)
+        self.assertFalse(self.banned("198.51.100.1"))
+        self.hit("198.51.100.1", 5)
+        self.assertTrue(self.banned("198.51.100.1"))
+
+    def test_service_ports(self):
+        loopback_up()
+        for address, port in (("0.0.0.0", 23), ("127.0.0.1", 24), ("0.0.0.0", 8080)):
+            server = socket.socket()
+            self.addCleanup(server.close)
+            server.bind((address, port))
+            server.listen()
+        for _ in range(2):
+            self.watch.rules_engine.update_service_ports()
+        self.assertEqual(self.watch.rules_engine.service_ports, {23, 8080})
+        self.assertEqual(self.log.getvalue().count("WARNING: A service of this host uses trap port"), 1)
+        self.assertIn("uses trap port 23", self.log.getvalue())
+
+    def test_forged_flood_is_limited(self):
+        self.watch.nft.rebuild([])
+        with mock.patch.object(W.NftablesManager, "ban_ip", return_value=True):
+            for i in range(300):
+                self.hit(f"198.51.{i >> 8}.{i & 255}")
+            self.assertEqual(len(self.db.get_active_bans()), 100)
+            self.assertEqual(self.log.getvalue().count("New bans are paused"), 1)
+            for _ in range(95):  # Somebody who goes on meanwhile cannot fill the memory
+                self.hit("203.0.113.99", 22)
+            self.assertEqual(len(self.watch.hit_tracker.hits["203.0.113.99"][1][2]), 5)
+            self.watch.recent_bans = W.deque((t - 60 for t in self.watch.recent_bans), maxlen=100)  # A minute later
+            self.hit("198.51.100.1")
+        self.assertIsNotNone(self.db.get_ban("198.51.100.1"))
+
+    def test_corrected_clock_does_not_pause_bans(self):
+        self.watch.nft.rebuild([])
+        with mock.patch.object(W.NftablesManager, "ban_ip", return_value=True), mock.patch.object(W.NetWatch, "MAX_BANS_PER_MINUTE", 3):
+            self.watch.recent_bans = W.deque(maxlen=3)
+            for i in range(3):
+                self.hit(f"198.51.100.{i}")
+            self.watch.recent_bans = W.deque((t - 61 for t in self.watch.recent_bans), maxlen=3)
+            with mock.patch.object(W.time, "time", return_value=time.time() - 1800):
+                self.hit("198.51.100.9")
+        self.assertIn("198.51.100.9", [ip for ip, _ in self.db.get_active_bans()])
+
+    def test_full_disk_does_not_stop_the_protection(self):
+        self.watch.nft.rebuild([])
+        with mock.patch.object(W.Database, "add_ban", side_effect=sqlite3.OperationalError("database or disk is full")):
+            self.hit("198.51.100.1")
+        self.assertEqual(kernel(), {"198.51.100.1": 3600})
+
+    def test_rescue_ports(self):
+        """owner 10.9.2.2 <-> this host, which forwards ports 2222 and 8080 to other ports of container 10.9.1.2, as Docker does"""
+        with open("/proc/sys/net/ipv4/ip_forward", "w") as f:  # Applies to this namespace only
+            f.write("1")
+        container, owner = add_host(self, "test1", "10.9.1"), add_host(self, "test2", "10.9.2")
+        nft("add table ip nat\nadd chain ip nat pre { type nat hook prerouting priority -100; }\n"
+            "add rule ip nat pre tcp dport 2222 dnat to 10.9.1.2:80\nadd rule ip nat pre tcp dport 8080 dnat to 10.9.1.2:22")
+        serve = ("import socket, threading\ndef echo(c):\n    while True: c.sendall(c.recv(9) or exit())\n"
+                 "def tcp(port):\n    s = socket.socket(); s.bind(('', port)); s.listen(99)\n"
+                 "    while True: threading.Thread(target=echo, args=(s.accept()[0],), daemon=True).start()\n"
+                 "def udp(port):\n    s = socket.socket(type=socket.SOCK_DGRAM); s.bind(('', port))\n    while True: s.sendto(*s.recvfrom(9))\n"
+                 "for f, port in ((tcp, 22), (tcp, 80), (udp, 53), (udp, 51820)): threading.Thread(target=f, args=(port,)).start()\nprint('up', flush=True)")
+        for prefix in ([], ["nsenter", "-t", str(container), "-n"]):
+            server = subprocess.Popen(prefix + [sys.executable, "-c", serve], stdout=subprocess.PIPE)
+            self.addCleanup(server.stdout.close), self.addCleanup(server.wait), self.addCleanup(server.kill)
+            server.stdout.readline()
+
+        def reach(port, kind="STREAM"):  # Ten round trips, so also packets of an established connection have to pass
+            ask = (f"import socket\ns = socket.socket(type=socket.SOCK_{kind}); s.settimeout(0.7)\ntry:\n    s.connect(('10.9.2.1', {port}))\n"
+                   f"    for _ in range(10): s.send(b'q'); s.recv(9)\n    print('ok')\nexcept OSError: print('blocked')")
+            return subprocess.run(["nsenter", "-t", str(owner), "-n", sys.executable, "-c", ask], capture_output=True, text=True).stdout.strip()
+        services = ((22, "STREAM"), (2222, "STREAM"), (51820, "DGRAM"), (80, "STREAM"), (8080, "STREAM"), (53, "DGRAM"))
+        self.assertEqual([reach(*service) for service in services], ["ok"] * 6)
+        bans = [("10.9.2.2", time.time() + 600), ("2001:db8::1", math.inf)]
+        self.assertTrue(W.NftablesManager().rebuild(bans))
+        self.assertEqual([reach(*service) for service in services], ["blocked"] * 6)
+        self.assertTrue(self.watch.nft.rebuild(bans))
+        self.assertEqual([reach(*service) for service in services], ["ok"] * 3 + ["blocked"] * 3)
+        self.assertEqual([reach(22) for _ in range(4)], ["ok", "ok", "blocked", "blocked"])  # 5 attempts in total
+        self.assertTrue(self.watch.nft.is_intact())
 
     def test_unban_sticks(self):
         self.watch.nft.rebuild([])
@@ -399,6 +542,22 @@ class FirewallTest(unittest.TestCase):
         self.assertIn("Unban", self.watch.health())
         self.assertEqual(self.watch._process_packets(), 1)
 
+    def test_error_in_regular_checks_does_not_end_the_daemon(self):
+        self.watch.nft.rebuild([])
+        self.watch.sniffer, calls = self.sniffer(), []
+
+        def fail():
+            calls.append(1)
+            if len(calls) == 3:
+                self.watch._shutdown_event.set()
+            raise ValueError("unexpected output of a program")
+        self.watch.poll_interval = 0.1
+        self.watch.packet_queue.put(("198.51.100.1", 23, "syn_scan", (1, 23, 1), time.time()))
+        with mock.patch.object(W, "get_service_ports", fail):
+            self.assertEqual(self.watch._process_packets(), 0)
+        self.assertEqual(len(calls), 3)
+        self.assertTrue(self.banned("198.51.100.1"))
+
     def test_port_scan_counts_distinct_ports(self):
         self.watch.nft.rebuild([])
         for port in (80, 443, 80, 443, 8080, 8443, 80, 443):
@@ -420,21 +579,21 @@ class FirewallTest(unittest.TestCase):
                     log.append((now, port))
                     recent = [p for t, p in log if t > now - rule["window"]]
                     expected = len(set(recent)) if kind == "port_scan" else len(recent)
-                    count = tracker.add_hit("a", 0, rule, port, now)
-                    self.assertEqual(count >= rule["threshold"], expected >= rule["threshold"])
+                    count = tracker.add_hit("a", 0, rule["window"], port if kind == "port_scan" else len(log), now)
+                    self.assertEqual(count, expected)
 
     def test_tracker_memory_is_bounded(self):
         tracker, limit = W.InMemoryHitTracker(), W.InMemoryHitTracker.MAX_TRACKED_IPS
-        rule, now = {"type": "port_rate", "threshold": 10, "window": 60}, time.time()
+        now = time.time()
         for i in range(limit + 1000):
-            tracker.add_hit(str(i), 0, rule, 443, now)
-            tracker.add_hit("0", 0, rule, 443, now)  # An active IP must survive the flood
+            tracker.add_hit(str(i), 0, 60, 443, now)
+            tracker.add_hit("0", 0, 60, 443, now)  # An active IP must survive the flood
         self.assertEqual(len(tracker.hits), limit)
         self.assertIn("0", tracker.hits)
-        for _ in range(100000):
-            tracker.add_hit("0", 0, rule, 443, now)
-        self.assertEqual(len(tracker.hits["0"][1][0]), 10)
-        tracker.add_hit("late", 0, rule, 443, now + 500)
+        for i in range(100000):  # 100 per second. Only those of the last minute are kept
+            tracker.add_hit("0", 0, 60, i, now - 1000 + i / 100)
+        self.assertEqual(len(tracker.hits["0"][1][0]), 6000)
+        tracker.add_hit("late", 0, 60, 443, now + 500)
         tracker.prune_expired(-400)  # As if 400 seconds had passed
         self.assertEqual(list(tracker.hits), ["late"])
 
@@ -457,7 +616,8 @@ class ConfigTest(unittest.TestCase):
 
     def test_valid_config(self):
         config = self.load({"whitelist_ips": ["203.0.113.7", "2001:db8::/32", "192.168.1.5/24"], "db_path": "data/bans.db",
-                            "history_db_path": "/var/lib/x.db", "poll_interval": 0, "destination_ips": ["203.0.113.5"]})
+                            "history_db_path": "/var/lib/x.db", "poll_interval": 0, "destination_ips": ["203.0.113.5"],
+                            "rescue_ports": ["22/tcp", "51820/udp"]})
         self.assertEqual(config["db_path"], os.path.dirname(self.path) + "/data/bans.db")
         self.assertEqual(config["history_db_path"], "/var/lib/x.db")
         self.assertEqual(config["unban_check_interval"], 60)
@@ -465,10 +625,13 @@ class ConfigTest(unittest.TestCase):
 
     def test_all_mistakes_are_listed(self):
         report = self.problems({"whitelist_ips": ["203.0.113.7", "10.0.0.0/33", 5], "interfaces": "ens3", "unban_check_interval": 0,
-                                "history_db_enable": "yes", "destination_ips": ["10.0.0.0/8"], "db_path": ""})
+                                "history_db_enable": "yes", "destination_ips": ["10.0.0.0/8"], "db_path": "",
+                                "rescue_ports": [22, "22", "0/tcp", "70000/udp", "22/tcp; drop", "443/tcp"]})
         for part in ("'whitelist_ips': \"10.0.0.0/33\"", "'whitelist_ips': 5", "'interfaces' must be a list", "'unban_check_interval'",
-                     "'history_db_enable' must be true or false", "'destination_ips': \"10.0.0.0/8\"", "'db_path'"):
+                     "'history_db_enable' must be true or false", "'destination_ips': \"10.0.0.0/8\"", "'db_path'", "'rescue_ports': 22 is not",
+                     "'rescue_ports': \"22\"", "'rescue_ports': \"0/tcp\"", "'rescue_ports': \"70000/udp\"", "'rescue_ports': \"22/tcp; drop\""):
             self.assertIn(part, report)
+        self.assertNotIn("443/tcp", report)
         self.assertNotIn("203.0.113.7", report)
 
     def test_broken_or_missing_files(self):
@@ -501,7 +664,7 @@ class ConfigTest(unittest.TestCase):
     def test_command_line_check(self):
         shutil.copy(W.__file__, self.tmp.name + "/libpcap-watch.py")
         check = lambda *args: subprocess.run([sys.executable, self.tmp.name + "/libpcap-watch.py", "--check-config", *args], cwd="/",
-                                             capture_output=True, text=True, env={**os.environ, "PYTHONPATH": SCAPY_PATH})
+                                             capture_output=True, text=True)
         write_json(self.tmp.name + "/rules.json", [{"type": "port_scan", "threshold": 5, "window": 15, "ban_duration": 60, "description": "x"}])
         write_json(self.path, {})
         self.assertEqual((check().returncode, check().stdout), (0, "Configuration is valid, 1 rules found.\n"))
@@ -509,29 +672,17 @@ class ConfigTest(unittest.TestCase):
         self.assertEqual(check().returncode, 1)
         self.assertIn("'whitelist_ips' must be a list", check().stderr)
 
-    @unittest.skipUnless(ctypes.util.find_library("pcap"), "needs libpcap")
     def test_packet_filter(self):
-        """Compile the filter with the real libpcap and run it on handmade packets."""
+        """Compile the filter and run it on handmade packets."""
         pcap = ctypes.CDLL(ctypes.util.find_library("pcap"))
-        program = type("Program", (ctypes.Structure,), {"_fields_": [("len", ctypes.c_uint), ("code", ctypes.c_void_p)]})
+        program = type("Program", (ctypes.Structure,), {"_fields_": [("len", ctypes.c_uint), ("code", ctypes.c_char_p)]})
         header = type("Header", (ctypes.Structure,), {"_fields_": [("sec", ctypes.c_long), ("usec", ctypes.c_long),
                                                                    ("caplen", ctypes.c_uint32), ("len", ctypes.c_uint32)]})
-        pcap.pcap_open_dead.restype, pcap.pcap_open_dead.argtypes = ctypes.c_void_p, [ctypes.c_int, ctypes.c_int]
-        pcap.pcap_compile.argtypes = [ctypes.c_void_p, ctypes.POINTER(program), ctypes.c_char_p, ctypes.c_int, ctypes.c_uint32]
-        pcap.pcap_offline_filter.argtypes = [ctypes.POINTER(program), ctypes.POINTER(header), ctypes.c_char_p]
-        handle = pcap.pcap_open_dead(1, 262144)
 
         def matches(config, target, flags):
-            code = program()
-            self.assertEqual(pcap.pcap_compile(handle, ctypes.byref(code), W.build_bpf_filter(config).encode(), 1, 0xFFFFFFFF), 0)
-            tcp = struct.pack("!HHIIHHHH", 40000, 23, 1, 0, (5 << 12) | flags, 64240, 0, 0)
-            if ":" in target:
-                packet = b"\0" * 12 + b"\x86\xdd" + struct.pack("!IHBB", 6 << 28, len(tcp), 6, 64)
-                packet += socket.inet_pton(socket.AF_INET6, "2001:db8::99") + socket.inet_pton(socket.AF_INET6, target) + tcp
-            else:
-                packet = b"\0" * 12 + b"\x08\x00" + struct.pack("!BBHHHBBH", 0x45, 0, 20 + len(tcp), 1, 0, 64, 6, 0)
-                packet += socket.inet_aton("198.51.100.99") + socket.inet_aton(target) + tcp
-            return pcap.pcap_offline_filter(ctypes.byref(code), ctypes.byref(header(0, 0, len(packet), len(packet))), packet) != 0
+            code = W.compile_filter(W.build_bpf_filter(config))
+            packet = tcp_packet("2001:db8::99" if ":" in target else "198.51.100.99", target, flags)
+            return pcap.pcap_offline_filter(ctypes.byref(program(len(code) // 8, code)), ctypes.byref(header(0, 0, len(packet), len(packet))), packet) != 0
 
         own = W.CaptureConfig(["x"], ["203.0.113.5", "2001:db8::5"])
         for address, other in (("203.0.113.5", "203.0.113.6"), ("2001:db8::5", "2001:db8::6")):
@@ -754,7 +905,7 @@ def ping(path, timeout=5):
         return type(e).__name__
 
 
-@unittest.skipUnless(HAVE_SCAPY and shutil.which("ip") and shutil.which("nsenter"), "needs Scapy, iproute2 and nsenter")
+@unittest.skipUnless(shutil.which("ip") and shutil.which("nsenter"), "needs iproute2 and nsenter")
 class DaemonTest(unittest.TestCase):
     """Runs the real program as its own process, the way systemd does, and sends it real packets."""
 
@@ -858,6 +1009,15 @@ class DaemonTest(unittest.TestCase):
         self.attack(daemon, peer, "10.9.3.4", "10.9.3.1")  # The first address is still covered
         time.sleep(2.5)
         self.assertEqual(daemon.log().count("have changed"), 1)
+        self.assertEqual(ping(self.socket), "pong!")
+
+    def test_one_of_two_interfaces_fails(self):
+        write_json(self.app + "libpcap-config.json", {"whitelist_ips": ["127.0.0.0/8"], "unban_check_interval": 1, "interfaces": ["test3", "test4"]})
+        add_host(self, "test4", "10.9.4")
+        daemon, peer = self.start_with_network()
+        ip("link", "del", "test4")
+        self.assertTrue(wait_for(lambda: "WARNING: Capture on test4 has ended" in daemon.log()), daemon.log())
+        self.attack(daemon, peer, "10.9.3.3", "10.9.3.1")
         self.assertEqual(ping(self.socket), "pong!")
 
     def test_interface_that_is_created_again(self):

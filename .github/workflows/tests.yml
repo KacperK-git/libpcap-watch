@@ -19,14 +19,14 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      # Every image brings its own versions of Python, Scapy, libpcap and nftables. The kernel is the runner's.
+      # Every image brings its own versions of Python, libpcap and nftables. The kernel is the runner's.
       - name: Run the tests in ${{ matrix.image }}
         run: |
           docker run --rm --privileged -e CI -e DEBIAN_FRONTEND=noninteractive -v "$PWD:/repo" -w /repo "${{ matrix.image }}" sh -ec '
             apt-get update -q
-            apt-get install -qy --no-install-recommends nftables iproute2 util-linux libpcap0.8 python3 python3-scapy
+            apt-get install -qy --no-install-recommends nftables iproute2 util-linux libpcap0.8 python3
             nft --version
-            python3 -c "import platform, scapy; print(\"Python\", platform.python_version(), \"| Scapy\", scapy.VERSION, \"| kernel\", platform.release())"
+            python3 -c "import platform; print(\"Python\", platform.python_version(), \"| kernel\", platform.release())"
             python3 libpcap-watch.py --check-config
             python3 tests/test_libpcap_watch.py
           '

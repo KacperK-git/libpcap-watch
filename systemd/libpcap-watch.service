@@ -12,6 +12,8 @@ WorkingDirectory=/usr/local/libpcap-watch
 ExecStart=/usr/bin/python3 /usr/local/libpcap-watch/libpcap-watch.py
 Restart=on-failure
 RestartSec=10
+# During an attack, the services of this host get the processor first. Without an attack this changes nothing.
+CPUWeight=20
 
 [Install]
 WantedBy=multi-user.target

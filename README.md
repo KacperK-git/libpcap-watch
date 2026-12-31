@@ -2,12 +2,12 @@
 
 [![tests](https://github.com/KacperK-git/libpcap-watch/actions/workflows/tests.yml/badge.svg)](https://github.com/KacperK-git/libpcap-watch/actions/workflows/tests.yml)
 
-A real-time Network Intrusion Prevention System (IPS) for Linux. libpcap-watch captures suspicious TCP packets with a kernel-level BPF filter via Scapy, evaluates their headers against configurable detection rules, and blocks attackers with nftables sets.
+A real-time Network Intrusion Prevention System (IPS) for Linux. libpcap-watch captures suspicious TCP packets with a kernel-level BPF filter, evaluates their headers against configurable detection rules, and blocks attackers with nftables sets.
 
 > [!IMPORTANT]
 > **Review `rules.json` before you enable the service.** The included rules are strict: a single packet to a trap port (for example Telnet, RDP, MySQL or Redis) means a 90 day ban.
 > * Remove the ports of every service you offer to the public. Otherwise its first visitor is banned.
-> * If your own IP address is static, add it to `whitelist_ips`, so that you cannot lock yourself out.
+> * If your own IP address is static, add it to `whitelist_ips`, so that you cannot lock yourself out. If it changes, `rescue_ports` can help.
 > * Try it with `--dry-run` first.
 
 ---
@@ -21,8 +21,8 @@ A real-time Network Intrusion Prevention System (IPS) for Linux. libpcap-watch c
     * **Port Scans:** Fast and slow sweeps across many distinct ports.
     * **Connection Floods:** Unusually many connection attempts to SSH, web, mail or VPN ports.
     * **Honeypot Traps:** Long-term bans for touching legacy, admin, database or IoT ports.
-* **Protection Against False Bans:** The host itself, its gateways, its DNS servers and well-known public resolvers are never banned. Replies to connections opened by the host or its containers always pass, even from a banned address.
-* **Bounded In-Memory Hit Tracking:** Constant effort per packet and a fixed upper limit of tracked addresses.
+* **Protection Against False Bans:** The host itself, its gateways, its DNS servers and well-known public resolvers are never banned. Replies to connections opened by the host or its containers always pass, even from a banned address. Optional rescue ports let you in from an address that is banned already.
+* **Made for Small Servers:** About 30 MB of memory with 25,000 bans. Constant effort per packet, a fixed upper limit of tracked addresses, and at most 100 bans per minute, so that a flood of forged packets cannot fill the firewall.
 * **Persistent Bans & Audit Log:** Active bans and the history are stored in SQLite. Bans are restored in one step after a restart or reboot, before the network is needed.
 * **Self-Repair:** The firewall table is rebuilt if another tool removes it. If the capture stops working, the daemon exits with an error so that systemd restarts it.
 * **Management CLI:** `libpcap-manage.py` lists, tests, repairs and removes bans, and provides metrics for monitoring.
@@ -33,7 +33,7 @@ A real-time Network Intrusion Prevention System (IPS) for Linux. libpcap-watch c
 * It counts connection attempts, not failed logins. For login-based protection, combine it with tools such as Fail2ban or CrowdSec.
 * The sender of a single packet can be forged. The addresses listed above are protected against that, but somebody could still get another address banned.
 * IPv6 bans apply to single addresses, so an attacker who owns a whole prefix can switch to another one.
-* If several interfaces are monitored and only one of them fails, the capture continues on the others without a warning.
+* If several interfaces are monitored and only one of them fails, the log shows a warning and the capture continues on the others.
 
 ---
 
@@ -50,7 +50,7 @@ A real-time Network Intrusion Prevention System (IPS) for Linux. libpcap-watch c
                      │
                      ▼
 ┌──────────────────────────────────────────┐
-│ Scapy / Python Engine (libpcap-watch.py) │
+│ Python Engine (libpcap-watch.py)         │
 │ Evaluates packet vs. rules.json          │
 └────────────────────┬─────────────────────┘
                      │
@@ -71,23 +71,21 @@ A real-time Network Intrusion Prevention System (IPS) for Linux. libpcap-watch c
 ### System Requirements
 
 * **Linux** with nftables and iproute2. Per-IP traffic statistics need nftables 0.9.5 and kernel 5.7 or newer. Older systems get the same protection without them.
-* **Python 3.9+** with **Scapy**, and **libpcap**
+* **Python 3.9+** and **libpcap**
 * **systemd** to run it as a service
 * **Root privileges** for packet capture and firewall changes
 
-It is in use on Debian 12 (kernel 6.1, nftables 1.0.6, Python 3.11, Scapy 2.5.0). The automated tests run on Debian 12 and 13 and on Ubuntu 22.04, 24.04 and 26.04. The badge at the top shows the current result.
+It is in use on Debian 12 (kernel 6.1, nftables 1.0.6, Python 3.11). The automated tests run on Debian 12 and 13 and on Ubuntu 22.04, 24.04 and 26.04. The badge at the top shows the current result.
 
 ### 1. Install Dependencies
 
 ```bash
 # Debian / Ubuntu
-sudo apt update && sudo apt install -y git nftables iproute2 libpcap0.8 python3 python3-scapy
+sudo apt update && sudo apt install -y git nftables iproute2 libpcap0.8 python3
 
-# Fedora, or RHEL / Rocky Linux with the EPEL repository (not tested)
-sudo dnf install -y git nftables iproute libpcap python3 python3-scapy
+# Fedora, RHEL or Rocky Linux (not tested)
+sudo dnf install -y git nftables iproute libpcap python3
 ```
-
-Use the packages of your distribution rather than `pip`. The service runs with the system's Python, and current distributions block `pip install` outside of virtual environments.
 
 ### 2. Download
 
@@ -150,6 +148,7 @@ This file is optional and ignored by git, so updates never touch it. Create it n
     "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16",
     "fc00::/7", "fe80::/10"
   ],
+  "rescue_ports": [],
   "rules_file": "rules.json",
   "db_path": "libpcap-watch.db",
   "history_db_path": "libpcap-watch-history.db",
@@ -164,6 +163,7 @@ This file is optional and ignored by git, so updates never touch it. Create it n
 * `destination_ips`: Only packets to these addresses are analyzed. Empty: all addresses of the monitored interfaces, including ones that are added later.
 * `filter_all_destinations`: Analyze packets to any destination, for example on a router.
 * `whitelist_ips`: Addresses and networks that are never banned. **Your list replaces the default list**, so repeat the entries above that you want to keep. Existing bans of whitelisted addresses are lifted at the next start.
+* `rescue_ports`: Ports at which every banned address still gets 5 attempts to connect, and then 6 per hour, for example `["51820/udp", "22/tcp"]`. Without a fixed address, this is your way back in if your provider gives you one that is banned already: connect to the server, then run `sudo ./libpcap-manage.py unban <your address>`. Use the ports on which your server really listens, and SSH only if it accepts nothing but keys. Empty: turned off.
 * `rules_file`, `db_path`, `history_db_path`: Relative paths start at the folder of the configuration file.
 * `history_db_enable`: Record all bans and unbans for the `history` command and the statistics.
 * `unban_check_interval`: Seconds between checks for expired bans, a damaged firewall table and changed addresses.
@@ -207,9 +207,9 @@ echo '{"rules_file": "rules.local.json"}' | sudo tee libpcap-config.json
 
 #### Rule Types
 * `stealth_anomaly`: Counts packets with illegal TCP flag combinations (no flags, FIN only, XMAS, SYN-FIN).
-* `port_scan`: Counts the distinct destination ports accessed by one address.
-* `port_rate`: Counts connection attempts to the given ports. Repeated attempts of a client that gets no answer count as well.
-* `honeypot_port`: Counts packets to trap ports. With a threshold of 1, a single packet leads to a ban.
+* `port_scan`: Counts the distinct destination ports accessed by one address. Ports with a running service do not count, because mail programs, for example, use many of them at once.
+* `port_rate`: Counts connection attempts to the given ports. The automatic repetitions of an attempt that gets no answer are not counted again.
+* `honeypot_port`: Counts connection attempts to trap ports. With a threshold of 1, a single packet leads to a ban. The log shows a warning if a service of this host uses a trap port.
 
 ---
 
@@ -289,7 +289,7 @@ sudo git pull
 sudo ./libpcap-watch.py --check-config && sudo systemctl restart libpcap-watch
 ```
 
-Existing bans stay active during the restart, and databases of older versions keep working.
+Existing bans stay active during the restart, and databases of older versions keep working. If `git pull` has changed `systemd/libpcap-watch.service`, copy it again as described under [Systemd Service Deployment](#systemd-service-deployment).
 
 **Going back to a version from before December 2026** needs one extra step, because old versions cannot take over the new firewall table: stop the service, run `sudo nft delete table inet pcap_watch`, then start the old version.
 
