@@ -4,11 +4,12 @@
 
 A real-time Network Intrusion Prevention System (IPS) for Linux. libpcap-watch captures suspicious TCP packets with a kernel-level BPF filter, evaluates their headers against configurable detection rules, and blocks attackers with nftables sets.
 
-> [!IMPORTANT]
-> **Review `rules.json` before you enable the service.** The included rules are strict: a single packet to a trap port (for example Telnet, RDP, MySQL or Redis) means a 90 day ban.
-> * Remove the ports of every service you offer to the public. Otherwise its first visitor is banned.
+> [!WARNING]
+> **Check the default rules before you enable the service. They can ban your visitors, and you.** `rules.json` is strict and contains many trap ports, for example for FTP, RDP, VNC, databases and Docker. A single packet to one of them means a 90 day ban.
+> * Remove the ports of every service that can be reached from outside. Otherwise its first visitor is banned. [Step 3 of the installation](#3-review-and-try-the-rules) shows how to find and test them.
+> * Your own connections count too, even successful logins: 15 connections to port 22 or 2222 (SSH) within 5 minutes mean a 1 hour ban.
 > * If your own IP address is static, add it to `whitelist_ips`, so that you cannot lock yourself out. If it changes, `rescue_ports` can help.
-> * Try it with `--dry-run` first.
+> * Updates can add trap ports to `rules.json`. Check the rules again before you restart the service.
 
 ---
 
@@ -20,7 +21,7 @@ A real-time Network Intrusion Prevention System (IPS) for Linux. libpcap-watch c
     * **Stealth & Evasion Scans:** Nmap NULL, FIN, XMAS, and SYN-FIN packets.
     * **Port Scans:** Fast and slow sweeps across many distinct ports.
     * **Connection Floods:** Unusually many connection attempts to SSH, web, mail or VPN ports.
-    * **Honeypot Traps:** Long-term bans for touching legacy, admin, database or IoT ports.
+    * **Honeypot Traps:** Long-term bans for touching the ports of legacy, admin, database, IoT, AI or industrial services.
 * **Protection Against False Bans:** The host itself, its gateways, its DNS servers and well-known public resolvers are never banned. Replies to connections opened by the host or its containers always pass, even from a banned address. Optional rescue ports let you in from an address that is banned already.
 * **Made for Small Servers:** About 30 MB of memory with 25,000 bans. Constant effort per packet, a fixed upper limit of tracked addresses, and at most 100 bans per minute, so that a flood of forged packets cannot fill the firewall.
 * **Persistent Bans & Audit Log:** Active bans and the history are stored in SQLite. Bans are restored in one step after a restart or reboot, before the network is needed.
@@ -96,12 +97,21 @@ cd /usr/local/libpcap-watch
 
 ### 3. Review and Try the Rules
 
-Adjust the rules as described under [Configuration](#configuration), check them, and watch what would be banned:
+The default rules do not know your server. Before you enable the service, compare them with what runs on it:
 
 ```bash
 sudo ./libpcap-watch.py --check-config
+```
+
+This warns about every trap port that a running service uses. It cannot see services that are stopped at the moment, or ports that are forwarded to another machine, so look for those in `rules.json` yourself. To change the rules, make [your own copy](#detection-rules-rulesjson).
+
+Then watch for a while what would be banned. Nothing is blocked yet:
+
+```bash
 sudo ./libpcap-watch.py --dry-run
 ```
+
+Use your server as usual during that time, for example over SSH. If your own address or a known visitor appears in an `ALERT` line, adjust the rules.
 
 ---
 
@@ -132,7 +142,7 @@ Settings are read when the daemon starts. After a change, check them and restart
 sudo ./libpcap-watch.py --check-config && sudo systemctl restart libpcap-watch
 ```
 
-The daemon does not start with an invalid configuration or invalid rules. The log lists every mistake.
+The daemon does not start with an invalid configuration or invalid rules. The log lists every mistake. A trap port that a running service uses only causes a warning, so read the output of the check.
 
 ### System Settings (`libpcap-config.json`)
 
@@ -179,6 +189,8 @@ sudo cp rules.json rules.local.json
 echo '{"rules_file": "rules.local.json"}' | sudo tee libpcap-config.json
 ```
 
+Some of the default trap ports belong to services that are often offered on purpose. Remove those you use from your copy, for example 21 and 990 (FTP), 3389 (RDP), 5060 (SIP), 5601 (Kibana), 5672 (RabbitMQ), 5900 to 5909 (VNC), 6443 (Kubernetes), 7777 (game servers), 9000 (Portainer, MinIO) or 10000 (Webmin).
+
 #### Example Rule Structure
 ```json
 [
@@ -192,10 +204,10 @@ echo '{"rules_file": "rules.local.json"}' | sudo tee libpcap-config.json
   {
     "type": "port_rate",
     "ports": [22, 2222],
-    "threshold": 10,
-    "window": 60,
-    "ban_duration": 7776000,
-    "description": "High SSH Connection Rate (10+ attempts in 60s)"
+    "threshold": 15,
+    "window": 300,
+    "ban_duration": 3600,
+    "description": "SSH Brute Force Attempt (15+ connections in 5m)"
   }
 ]
 ```
@@ -286,7 +298,13 @@ Then import the template in Zabbix and link it to the host.
 ```bash
 cd /usr/local/libpcap-watch
 sudo git pull
-sudo ./libpcap-watch.py --check-config && sudo systemctl restart libpcap-watch
+sudo ./libpcap-watch.py --check-config
+```
+
+An update can add trap ports to `rules.json`. If the check reports a mistake or warns about a port you use, change the rules first. Then restart the service:
+
+```bash
+sudo systemctl restart libpcap-watch
 ```
 
 Existing bans stay active during the restart, and databases of older versions keep working. If `git pull` has changed `systemd/libpcap-watch.service`, copy it again as described under [Systemd Service Deployment](#systemd-service-deployment).

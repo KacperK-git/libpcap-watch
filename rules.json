@@ -23,10 +23,10 @@
   {
     "type": "port_rate",
     "ports": [22, 2222],
-    "threshold": 10,
-    "window": 60,
-    "ban_duration": 7776000,
-    "description": "High SSH Connection Rate (10+ attempts in 60s)"
+    "threshold": 15,
+    "window": 300,
+    "ban_duration": 3600,
+    "description": "SSH Brute Force Attempt (15+ connections in 5m)"
   },
   {
     "type": "port_rate",
@@ -38,7 +38,7 @@
   },
   {
     "type": "honeypot_port",
-    "ports": [3306, 5432, 1433, 6379, 27017],
+    "ports": [3306, 5432, 1433, 6379, 27017, 1434, 1521],
     "threshold": 1,
     "window": 60,
     "ban_duration": 7776000,
@@ -46,7 +46,7 @@
   },
   {
     "type": "honeypot_port",
-    "ports": [23, 445, 139, 3389, 5900, 21],
+    "ports": [23, 445, 139, 3389, 5900, 21, 135, 990, 1723, 5632, 5901, 5902, 5903, 5904, 5905, 5906, 5907, 5908, 5909, 5985, 5986, 6000, 6001],
     "threshold": 1,
     "window": 60,
     "ban_duration": 7776000,
@@ -54,7 +54,7 @@
   },
   {
     "type": "honeypot_port",
-    "ports": [5555, 7547, 52869, 8291, 1900],
+    "ports": [5555, 7547, 52869, 8291, 1900, 554, 2000, 4567, 8728, 10001, 34567, 37777],
     "threshold": 1,
     "window": 60,
     "ban_duration": 7776000,
@@ -70,7 +70,7 @@
   },
   {
     "type": "honeypot_port",
-    "ports": [9200, 9300, 11211, 5984, 8086],
+    "ports": [9200, 9300, 11211, 5984, 8086, 5601, 5672, 9042],
     "threshold": 1,
     "window": 60,
     "ban_duration": 7776000,
@@ -110,7 +110,7 @@
   },
   {
     "type": "honeypot_port",
-    "ports": [111, 389, 636, 873, 2049],
+    "ports": [111, 389, 636, 873, 2049, 88, 427],
     "threshold": 1,
     "window": 60,
     "ban_duration": 7776000,
@@ -118,10 +118,26 @@
   },
   {
     "type": "honeypot_port",
-    "ports": [4444, 4445, 6666, 7777, 9999],
+    "ports": [4444, 4445, 6666, 7777, 9999, 31337, 54321],
     "threshold": 1,
     "window": 60,
     "ban_duration": 7776000,
     "description": "Honeypot Trap: Malware C2 Handlers & Backdoor Frameworks"
+  },
+  {
+    "type": "honeypot_port",
+    "ports": [11434, 18789, 8265, 8545],
+    "threshold": 1,
+    "window": 60,
+    "ban_duration": 7776000,
+    "description": "Honeypot Trap: Unprotected APIs (Ollama, OpenClaw, Ray, Ethereum RPC)"
+  },
+  {
+    "type": "honeypot_port",
+    "ports": [102, 502, 2404, 9600, 44818],
+    "threshold": 1,
+    "window": 60,
+    "ban_duration": 7776000,
+    "description": "Honeypot Trap: Industrial Control Systems (Siemens S7, Modbus, IEC 104)"
   }
 ]
